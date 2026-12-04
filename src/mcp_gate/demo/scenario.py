@@ -532,7 +532,7 @@ async def _run_demo_async(
 
 def _enable_windows_vt_ansi() -> None:
     """Enable virtual terminal ANSI processing on Windows consoles when available."""
-    if os.name != "nt":
+    if sys.platform != "win32":
         return
     try:
         import ctypes

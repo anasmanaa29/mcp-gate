@@ -7,7 +7,6 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import cast
 
 import yaml
 
@@ -220,11 +219,13 @@ def _require_str_tuple(value: object, field_name: str) -> tuple[str, ...]:
 
 
 def _require_secret_action(value: object, field_name: str) -> SecretAction:
-    if value not in ("block", "redact"):
-        raise PolicyConfigError(
-            f"Field '{field_name}' must be 'block' or 'redact', got {value!r}."
-        )
-    return cast(SecretAction, value)
+    if value == "block":
+        return "block"
+    if value == "redact":
+        return "redact"
+    raise PolicyConfigError(
+        f"Field '{field_name}' must be 'block' or 'redact', got {value!r}."
+    )
 
 
 def _resolve_root(raw_path: str, base_dir: Path) -> Path:
