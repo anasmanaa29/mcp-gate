@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=77.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mcp-gate"
+version = "0.1.0"
+description = "Lightweight, 100% local runtime security proxy and policy firewall for MCP servers"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{ name = "mcp-gate contributors" }]
+dependencies = [
+    "PyYAML>=6.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+    "mypy>=1.10",
+    "types-PyYAML>=6.0.12",
+]
+
+[project.scripts]
+mcp-gate = "mcp_gate.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/anasmanaa29/mcp-gate"
+Repository = "https://github.com/anasmanaa29/mcp-gate"
+Issues = "https://github.com/anasmanaa29/mcp-gate/issues"
+
+[tool.setuptools]
+package-dir = { "" = "src" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+mcp_gate = ["py.typed"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unused_configs = true
+disallow_any_generics = true
+disallow_untyped_defs = true
+no_implicit_optional = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+mypy_path = "src"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"

@@ -1,0 +1,220 @@
+"""Unified policy evaluation facade combining tool access, path sandbox, and secrets."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+
+from mcp_gate.errors import ERR_SECRET_BLOCKED
+from mcp_gate.policies.path_sandbox import PathSandbox
+from mcp_gate.policies.schema import PolicyConfig
+from mcp_gate.policies.secrets import SecretScanner
+from mcp_gate.policies.taint import SessionTaintTracker
+from mcp_gate.policies.tool_access import ToolAccessPolicy
+from mcp_gate.types import JsonObject, PolicyVerdict
+
+
+class PolicyEngine:
+    """Evaluates MCP tool discovery, invocation requests, and tool responses."""
+
+    def __init__(self, config: PolicyConfig) -> None:
+        self._config = config
+        self._tool_access = ToolAccessPolicy(config.tools)
+        self._path_sandbox = PathSandbox(config.paths)
+        self._secret_scanner = SecretScanner(config.secrets)
+        self._audit_redactor = SecretScanner(config.secrets, force_redact_only=True)
+        self._taint_tracker = SessionTaintTracker(config.taint)
+
+    @property
+    def config(self) -> PolicyConfig:
+        return self._config
+
+    @property
+    def audit_redactor(self) -> SecretScanner:
+        """Return a redact-only SecretScanner for sanitizing audit log records."""
+        return self._audit_redactor
+
+    @property
+    def taint_tracker(self) -> SessionTaintTracker:
+        """Return the stateful session taint tracker for untrusted-source -> sink rules."""
+        return self._taint_tracker
+
+    def filter_tools_list(self, tools: Sequence[JsonObject]) -> list[JsonObject]:
+        """Filter denied tools out of a tools/list response when configured."""
+        return self._tool_access.filter_tools(tools)
+
+    def evaluate_tool_call(
+        self, tool_name: str, arguments: JsonObject
+    ) -> PolicyVerdict:
+        """Enforce ACLs, taint latch, path sandbox, and outbound secret guard."""
+        # 1. Allowlist / denylist check
+        access_verdict = self._tool_access.is_allowed(tool_name)
+        if not access_verdict.allowed:
+            return access_verdict
+
+        # 2. Session taint latch check (untrusted_sources -> sensitive_sinks)
+        taint_verdict = self._taint_tracker.check_before_call(tool_name)
+        if not taint_verdict.allowed:
+            return taint_verdict
+
+        # 3. Workspace filesystem path boundary check
+        path_verdict = self._path_sandbox.validate_arguments(tool_name, arguments)
+        if not path_verdict.allowed:
+            return path_verdict
+
+        # 4. Outbound credential exfiltration guard (secrets.scan_requests)
+        if self._config.secrets.enabled and self._config.secrets.scan_requests:
+            outbound_scan = self._secret_scanner.scan_and_transform(arguments)
+            if outbound_scan.matched_rule_ids:
+                findings = outbound_scan.matched_rule_ids
+                return PolicyVerdict(
+                    allowed=False,
+                    decision="BLOCKED",
+                    category="secret_leak",
+                    rule_id=findings[0],
+                    reason=(
+                        f"Outbound arguments to tool '{tool_name}' blocked due to "
+                        f"detected secret pattern(s): {', '.join(findings)}."
+                    ),
+                    error_code=ERR_SECRET_BLOCKED,
+                    findings=findings,
+                )
+
+        # 5. Permitted call: engage session taint latch if tool is an untrusted source
+        self._taint_tracker.record_permitted_call(tool_name)
+
+        return PolicyVerdict(
+            allowed=True,
+            decision="ALLOWED",
+            category="policy",
+            rule_id=access_verdict.rule_id,
+        )
+
+    def evaluate_tool_response(
+        self, tool_name: str, response_obj: JsonObject
+    ) -> tuple[PolicyVerdict, JsonObject]:
+        """Inspect a tools/call response (result or error) for leaked secrets."""
+        if not self._config.secrets.enabled:
+            return (
+                PolicyVerdict(
+                    allowed=True, decision="ALLOWED", category="secret_leak"
+                ),
+                response_obj,
+            )
+
+        updated: JsonObject = dict(response_obj)
+        matched_rules: list[str] = []
+        should_block = False
+        was_modified = False
+
+        for field_name in ("result", "error"):
+            if field_name not in response_obj:
+                continue
+            scan = self._secret_scanner.scan_and_transform(response_obj[field_name])
+            if scan.matched_rule_ids:
+                for rule_id in scan.matched_rule_ids:
+                    if rule_id not in matched_rules:
+                        matched_rules.append(rule_id)
+                if scan.should_block:
+                    should_block = True
+                if scan.was_modified:
+                    was_modified = True
+                    updated[field_name] = scan.redacted_payload
+
+        if not matched_rules:
+            return (
+                PolicyVerdict(
+                    allowed=True, decision="ALLOWED", category="secret_leak"
+                ),
+                response_obj,
+            )
+
+        findings = tuple(matched_rules)
+        primary_rule = findings[0]
+
+        if should_block:
+            return (
+                PolicyVerdict(
+                    allowed=False,
+                    decision="BLOCKED",
+                    category="secret_leak",
+                    rule_id=primary_rule,
+                    reason=(
+                        f"Response from tool '{tool_name}' blocked due to detected "
+                        f"secret pattern(s): {', '.join(findings)}."
+                    ),
+                    error_code=ERR_SECRET_BLOCKED,
+                    findings=findings,
+                ),
+                response_obj,
+            )
+
+        return (
+            PolicyVerdict(
+                allowed=True,
+                decision="REDACTED" if was_modified else "ALLOWED",
+                category="secret_leak",
+                rule_id=primary_rule,
+                reason=(
+                    f"Redacted secret pattern(s) in response from tool '{tool_name}': "
+                    f"{', '.join(findings)}."
+                ),
+                findings=findings,
+            ),
+            updated,
+        )
+
+    def evaluate_server_event(
+        self, method_name: str, event_obj: JsonObject
+    ) -> tuple[PolicyVerdict, JsonObject]:
+        """Scan server notifications or server-initiated requests for secret leaks."""
+        if not self._config.secrets.enabled or "params" not in event_obj:
+            return (
+                PolicyVerdict(
+                    allowed=True, decision="ALLOWED", category="secret_leak"
+                ),
+                event_obj,
+            )
+
+        scan = self._secret_scanner.scan_and_transform(event_obj["params"])
+        if not scan.matched_rule_ids:
+            return (
+                PolicyVerdict(
+                    allowed=True, decision="ALLOWED", category="secret_leak"
+                ),
+                event_obj,
+            )
+
+        findings = scan.matched_rule_ids
+        if scan.should_block:
+            return (
+                PolicyVerdict(
+                    allowed=False,
+                    decision="BLOCKED",
+                    category="secret_leak",
+                    rule_id=findings[0],
+                    reason=(
+                        f"Server message '{method_name}' dropped due to detected "
+                        f"secret pattern(s): {', '.join(findings)}."
+                    ),
+                    error_code=ERR_SECRET_BLOCKED,
+                    findings=findings,
+                ),
+                event_obj,
+            )
+
+        updated = dict(event_obj)
+        updated["params"] = scan.redacted_payload
+        return (
+            PolicyVerdict(
+                allowed=True,
+                decision="REDACTED",
+                category="secret_leak",
+                rule_id=findings[0],
+                reason=(
+                    f"Redacted secret pattern(s) in server message '{method_name}': "
+                    f"{', '.join(findings)}."
+                ),
+                findings=findings,
+            ),
+            updated,
+        )

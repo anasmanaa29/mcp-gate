@@ -1,0 +1,79 @@
+# mcp-gate v0.1.0 policy configuration
+# Relative paths under `paths` resolve against the current working directory
+# (unless overridden programmatically via `base_dir`).
+version: "1"
+
+tools:
+  # Optional allowlist (fnmatch globs supported).
+  # Omit `allowlist` to permit all tools not listed in `denylist`.
+  # An empty list (`allowlist: []`) denies all tools (fail-closed).
+  allowlist:
+    - "read_file"
+    - "list_directory"
+    - "dump_config"
+  # Explicit denylist ALWAYS takes precedence over allowlist.
+  denylist:
+    - "exec_*"
+    - "shell*"
+    - "delete_*"
+  # Filter policy-denied tools from tools/list after raw integrity checks run.
+  hide_denied_tools: true
+
+paths:
+  enabled: true
+  workspace_root: "."
+  allowed_roots:
+    - "."
+  path_arg_names:
+    - "path"
+    - "paths"
+    - "file"
+    - "files"
+    - "filepath"
+    - "file_path"
+    - "filename"
+    - "dir"
+    - "directory"
+    - "folder"
+    - "root"
+    - "cwd"
+    - "source"
+    - "src"
+    - "destination"
+    - "dest"
+    - "target"
+    - "uri"
+  # Also inspect all other nested string arguments for traversal or out-of-root paths.
+  scan_all_string_arguments: true
+
+secrets:
+  enabled: true
+  # Fail-closed default: "block" drops leaking responses and returns JSON-RPC -32004.
+  # Set to "redact" to replace matches with [REDACTED:<rule_id>] and forward sanitized text.
+  action: "block"
+  # Bidirectional secret guard: block (-32004) outgoing tools/call arguments
+  # containing raw or UTF-8 base64-encoded credentials before they reach the server.
+  scan_requests: true
+  builtins:
+    - "aws_access_key"
+    - "aws_secret_key"
+    - "github_token"
+    - "private_key_pem"
+    - "api_key_vendor"
+    - "jwt_token"
+    - "connection_uri"
+    - "dotenv_secret"
+  custom_patterns: []
+
+taint:
+  enabled: true
+  # Indirect prompt-injection defense (session taint latch):
+  # Once any tool matching `untrusted_sources` executes in a session, subsequent
+  # calls to `sensitive_sinks` are blocked fail-closed (-32001, taint_violation).
+  untrusted_sources: []
+  sensitive_sinks: []
+
+integrity:
+  block_on_poisoning: true
+  pin_session_tools: true
+  allow_unpinned_tools: false
