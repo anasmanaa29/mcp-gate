@@ -1,6 +1,7 @@
 # mcp-gate
 
 [![CI](https://github.com/anasmanaa29/mcp-gate/actions/workflows/ci.yml/badge.svg)](https://github.com/anasmanaa29/mcp-gate/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/mcp-gate-firewall.svg)](https://pypi.org/project/mcp-gate-firewall/)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![Typed: mypy --strict](https://img.shields.io/badge/typing-mypy%20--strict-1f6feb.svg)](https://mypy-lang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
@@ -40,7 +41,13 @@ flowchart LR
 ### 1. Install
 
 ```bash
-# Standard venv + pip
+# From PyPI (installs the `mcp-gate` CLI):
+pip install mcp-gate-firewall
+
+# Or run directly without cloning via uvx:
+uvx --from mcp-gate-firewall mcp-gate demo
+
+# From source (editable install):
 python -m venv .venv
 # Linux / macOS:
 source .venv/bin/activate
@@ -48,9 +55,6 @@ source .venv/bin/activate
 .\.venv\Scripts\Activate.ps1
 
 pip install -e .
-
-# Or with uv:
-uv pip install -e .
 ```
 
 ### 2. Run the Built-In Live Attack Demo

@@ -3,7 +3,7 @@ requires = ["setuptools>=77.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "mcp-gate"
+name = "mcp-gate-firewall"
 version = "0.1.0"
 description = "Lightweight, 100% local runtime security proxy and policy firewall for MCP servers"
 readme = "README.md"
