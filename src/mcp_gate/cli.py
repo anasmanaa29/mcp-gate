@@ -20,6 +20,7 @@ from mcp_gate.integrity.lockfile import (
     load_lockfile,
     save_lockfile,
     verify_command_against_lockfile,
+    verify_instructions_against_lockfile,
     verify_server_info_against_lockfile,
     verify_tools_against_lockfile,
 )
@@ -230,6 +231,11 @@ async def _execute_lock_async(
         )
         if info_drift is not None:
             mismatches.append(info_drift)
+        instr_drift = verify_instructions_against_lockfile(
+            catalog.instructions, existing_lock
+        )
+        if instr_drift is not None:
+            mismatches.append(instr_drift)
         mismatches.extend(
             verify_tools_against_lockfile(
                 catalog.tools,
@@ -255,6 +261,7 @@ async def _execute_lock_async(
         catalog.tools,
         server_cmd,
         server_info=catalog.server_info,
+        instructions=catalog.instructions,
     )
     save_lockfile(lockfile, output_path)
     stdout.write(

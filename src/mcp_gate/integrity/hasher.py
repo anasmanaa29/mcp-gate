@@ -105,3 +105,10 @@ def compute_command_sha256(server_command: Sequence[str]) -> str:
     """Compute canonical SHA-256 digest over an ordered server command argv."""
     argv_json: list[JsonValue] = [str(part) for part in server_command]
     return sha256_hex(canonical_json_bytes(argv_json))
+
+
+def compute_instructions_sha256(instructions: str | None) -> str | None:
+    """Compute canonical SHA-256 digest over MCP initialize `instructions` (or None)."""
+    if instructions is None:
+        return None
+    return sha256_hex(canonical_json_bytes(instructions))

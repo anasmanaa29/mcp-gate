@@ -212,3 +212,10 @@ def scan_tool_for_poisoning(tool: JsonObject) -> tuple[IntegrityFinding, ...]:
     findings: list[IntegrityFinding] = []
     _walk_json_strings(tool_name, tool, "", findings, depth=0)
     return tuple(findings)
+
+
+def scan_instructions_for_poisoning(instructions: str) -> tuple[IntegrityFinding, ...]:
+    """Inspect MCP `initialize` `result.instructions` for prompt-injection and smuggling."""
+    return tuple(
+        _scan_string("<initialize>", instructions, "initialize.result.instructions")
+    )

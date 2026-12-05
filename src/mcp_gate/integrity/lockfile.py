@@ -15,6 +15,7 @@ from mcp_gate.integrity.hasher import (
     ToolFingerprint,
     compute_catalog_sha256,
     compute_command_sha256,
+    compute_instructions_sha256,
     compute_tool_fingerprint,
 )
 from mcp_gate.types import IntegrityFinding, JsonObject, is_json_object
@@ -126,6 +127,7 @@ class Lockfile:
     server_info: ServerInfo | None
     catalog_sha256: str
     tools: Mapping[str, LockedToolEntry]
+    instructions_sha256: str | None = None
 
     def to_dict(self) -> JsonObject:
         tools_obj: JsonObject = {
@@ -140,6 +142,7 @@ class Lockfile:
             "server_info": (
                 self.server_info.to_dict() if self.server_info is not None else None
             ),
+            "instructions_sha256": self.instructions_sha256,
             "catalog_sha256": self.catalog_sha256,
             "tools": tools_obj,
         }
@@ -150,11 +153,13 @@ def build_lockfile(
     server_command: Sequence[str],
     *,
     server_info: ServerInfo | None = None,
+    instructions: str | None = None,
     created_at: str | None = None,
 ) -> Lockfile:
     """Construct a deterministic Lockfile from discovered MCP Tool definitions."""
     cmd_tuple = tuple(str(part) for part in server_command)
     cmd_digest = compute_command_sha256(cmd_tuple)
+    instr_digest = compute_instructions_sha256(instructions)
 
     fingerprints: dict[str, ToolFingerprint] = {}
     entries: dict[str, LockedToolEntry] = {}
@@ -178,6 +183,7 @@ def build_lockfile(
         server_info=server_info,
         catalog_sha256=catalog_digest,
         tools=MappingProxyType(entries),
+        instructions_sha256=instr_digest,
     )
 
 
@@ -252,6 +258,13 @@ def load_lockfile(path: Path) -> Lockfile:
             "Lockfile 'server_info' must be a JSON object or null."
         )
 
+    raw_instr_sha = parsed.get("instructions_sha256")
+    instructions_sha256: str | None
+    if raw_instr_sha is None:
+        instructions_sha256 = None
+    else:
+        instructions_sha256 = _require_sha256(raw_instr_sha, "instructions_sha256")
+
     catalog_sha256 = _require_sha256(
         parsed.get("catalog_sha256"), "catalog_sha256"
     )
@@ -296,6 +309,7 @@ def load_lockfile(path: Path) -> Lockfile:
         server_info=server_info,
         catalog_sha256=catalog_sha256,
         tools=MappingProxyType(entries),
+        instructions_sha256=instructions_sha256,
     )
 
 
@@ -367,6 +381,51 @@ def extract_server_info_from_init_result(result_obj: JsonObject) -> ServerInfo |
     if not isinstance(name, str) or not isinstance(version, str):
         return None
     return ServerInfo(name=name, version=version)
+
+
+def extract_instructions_from_init_result(
+    result_obj: JsonObject,
+) -> tuple[str | None, IntegrityFinding | None]:
+    """Extract optional `instructions` string from MCP initialize `result`."""
+    if "instructions" not in result_obj or result_obj["instructions"] is None:
+        return None, None
+    raw_instructions = result_obj["instructions"]
+    if not isinstance(raw_instructions, str):
+        return (
+            None,
+            IntegrityFinding(
+                tool_name="<initialize>",
+                rule_id="malformed_instructions",
+                category="integrity",
+                reason="MCP initialize 'result.instructions' must be a string.",
+            ),
+        )
+    return raw_instructions, None
+
+
+def verify_instructions_against_lockfile(
+    live_instructions: str | None,
+    lockfile: Lockfile,
+) -> IntegrityFinding | None:
+    """Verify live MCP initialize `instructions` SHA-256 matches pinned Lockfile."""
+    live_sha = compute_instructions_sha256(live_instructions)
+    if live_sha != lockfile.instructions_sha256:
+        pinned_disp = (
+            f"{lockfile.instructions_sha256[:12]}..."
+            if lockfile.instructions_sha256 is not None
+            else "null"
+        )
+        live_disp = f"{live_sha[:12]}..." if live_sha is not None else "null"
+        return IntegrityFinding(
+            tool_name="<initialize>",
+            rule_id="instructions_drift",
+            category="integrity",
+            reason=(
+                f"MCP initialize instructions drifted from pinned lockfile: "
+                f"pinned sha256={pinned_disp}, live sha256={live_disp}."
+            ),
+        )
+    return None
 
 
 def verify_tools_against_lockfile(

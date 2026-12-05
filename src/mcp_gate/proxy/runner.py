@@ -267,6 +267,45 @@ class ProxyRunner:
 
         # Client response to a server-initiated request (e.g., roots/list, sampling)
         if not has_method and has_id and ("result" in msg or "error" in msg):
+            raw_resp_id = msg["id"]
+            safe_resp_id: RpcId | None = (
+                raw_resp_id if is_valid_rpc_id(raw_resp_id) else None
+            )
+            if self._guard.is_tainted:
+                self._log_event(
+                    direction="client_to_server",
+                    rpc_id=safe_resp_id,
+                    method="<client_response>",
+                    tool_name=None,
+                    decision="BLOCKED",
+                    category="integrity",
+                    rule_id="tainted_client_response",
+                    reason="Dropped client response to server request because session is integrity-tainted.",
+                )
+                return _ClientItemOutcome()
+            resp_verdict = self._policy.evaluate_client_response(msg)
+            if not resp_verdict.allowed:
+                code = resp_verdict.error_code or ERR_SECRET_BLOCKED
+                self._log_event(
+                    direction="client_to_server",
+                    rpc_id=safe_resp_id,
+                    method="<client_response>",
+                    tool_name=None,
+                    decision="BLOCKED",
+                    category=resp_verdict.category,
+                    rule_id=resp_verdict.rule_id,
+                    reason=resp_verdict.reason,
+                    findings=resp_verdict.findings,
+                )
+                if safe_resp_id is not None:
+                    return _ClientItemOutcome(
+                        forward_payload=build_error_response(
+                            safe_resp_id,
+                            code,
+                            f"mcp-gate blocked outbound client response: {resp_verdict.reason}",
+                        )
+                    )
+                return _ClientItemOutcome()
             return _ClientItemOutcome(forward_payload=msg)
 
         raw_method = msg.get("method")
@@ -552,6 +591,37 @@ class ProxyRunner:
             sanitized_val if is_json_object(sanitized_val) else {}
         )
 
+        int_verdict = self._guard.check_session_healthy()
+        if not int_verdict.allowed:
+            elapsed = (time.monotonic() - started) * 1000.0
+            code = int_verdict.error_code or ERR_INTEGRITY_VIOLATION
+            self._log_event(
+                direction="client_to_server",
+                rpc_id=rpc_id,
+                method="resources/read",
+                tool_name=raw_uri,
+                decision="BLOCKED",
+                category=int_verdict.category,
+                rule_id=int_verdict.rule_id,
+                reason=int_verdict.reason,
+                sanitized_args=sanitized_params,
+                findings=int_verdict.finding_summaries,
+                latency_ms=elapsed,
+            )
+            return _ClientItemOutcome(
+                immediate_error=build_error_response(
+                    rpc_id,
+                    code,
+                    f"mcp-gate blocked resources/read: {int_verdict.reason}",
+                    build_gate_error_data(
+                        int_verdict.category,
+                        rule_id=int_verdict.rule_id,
+                        reason=int_verdict.reason,
+                        findings=int_verdict.finding_summaries,
+                    ),
+                )
+            )
+
         verdict = self._policy.evaluate_resource_read(raw_params)
         if not verdict.allowed:
             elapsed = (time.monotonic() - started) * 1000.0
@@ -634,6 +704,38 @@ class ProxyRunner:
         sanitized_params: JsonObject = (
             sanitized_val if is_json_object(sanitized_val) else {}
         )
+
+        int_verdict = self._guard.check_session_healthy()
+        if not int_verdict.allowed:
+            elapsed = (time.monotonic() - started) * 1000.0
+            code = int_verdict.error_code or ERR_INTEGRITY_VIOLATION
+            self._log_event(
+                direction="client_to_server",
+                rpc_id=rpc_id,
+                method="prompts/get",
+                tool_name=raw_name,
+                decision="BLOCKED",
+                category=int_verdict.category,
+                rule_id=int_verdict.rule_id,
+                reason=int_verdict.reason,
+                sanitized_args=sanitized_params,
+                findings=int_verdict.finding_summaries,
+                latency_ms=elapsed,
+            )
+            return _ClientItemOutcome(
+                immediate_error=build_error_response(
+                    rpc_id,
+                    code,
+                    f"mcp-gate blocked prompts/get '{raw_name}': {int_verdict.reason}",
+                    build_gate_error_data(
+                        int_verdict.category,
+                        tool=raw_name,
+                        rule_id=int_verdict.rule_id,
+                        reason=int_verdict.reason,
+                        findings=int_verdict.finding_summaries,
+                    ),
+                )
+            )
 
         verdict = self._policy.evaluate_prompt_get(raw_params)
         if not verdict.allowed:
@@ -865,8 +967,24 @@ class ProxyRunner:
             safe_srv_id: RpcId | None = (
                 raw_srv_id if is_valid_rpc_id(raw_srv_id) else None
             )
+            srv_method = str(msg.get("method", "<server_request>"))
+            if self._guard.is_tainted:
+                self._log_event(
+                    direction="server_to_client",
+                    rpc_id=safe_srv_id,
+                    method=srv_method,
+                    tool_name=None,
+                    decision="BLOCKED",
+                    category="integrity",
+                    rule_id="tainted_server_request",
+                    reason=(
+                        f"Dropped server-initiated request '{srv_method}' because "
+                        f"session is integrity-tainted."
+                    ),
+                )
+                return []
             return self._sanitize_unsolicited_server_event(
-                str(msg.get("method", "<server_request>")), safe_srv_id, msg
+                srv_method, safe_srv_id, msg
             )
 
         # 4. Server response to a client request

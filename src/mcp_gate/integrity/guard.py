@@ -13,11 +13,16 @@ from mcp_gate.errors import (
 from mcp_gate.integrity.hasher import ToolFingerprint, compute_tool_fingerprint
 from mcp_gate.integrity.lockfile import (
     Lockfile,
+    extract_instructions_from_init_result,
     extract_server_info_from_init_result,
+    verify_instructions_against_lockfile,
     verify_server_info_against_lockfile,
     verify_tools_against_lockfile,
 )
-from mcp_gate.integrity.scanner import scan_tool_for_poisoning
+from mcp_gate.integrity.scanner import (
+    scan_instructions_for_poisoning,
+    scan_tool_for_poisoning,
+)
 from mcp_gate.policies.schema import IntegrityPolicy
 from mcp_gate.types import Decision, IntegrityFinding, JsonObject
 
@@ -83,34 +88,106 @@ class IntegrityGuard:
         self._verified_catalog_once = False
 
     def inspect_initialize_result(self, result_obj: JsonObject) -> IntegrityVerdict:
-        """Verify MCP initialize serverInfo against pinned Lockfile identity."""
+        """Verify MCP initialize serverInfo and instructions against lockfile & poisoning rules."""
         if self._tainted and self._taint_verdict is not None:
             return self._taint_verdict
 
-        if self._lockfile is None or self._lockfile.server_info is None:
+        integrity_findings: list[IntegrityFinding] = []
+
+        live_instructions, instr_malformed = extract_instructions_from_init_result(
+            result_obj
+        )
+        if instr_malformed is not None:
+            integrity_findings.append(instr_malformed)
+
+        if self._lockfile is not None:
+            live_info = extract_server_info_from_init_result(result_obj)
+            info_drift = verify_server_info_against_lockfile(
+                live_info, self._lockfile
+            )
+            if info_drift is not None:
+                integrity_findings.append(info_drift)
+
+            if instr_malformed is None:
+                instr_drift = verify_instructions_against_lockfile(
+                    live_instructions, self._lockfile
+                )
+                if instr_drift is not None:
+                    integrity_findings.append(instr_drift)
+
+        poisoning_findings: tuple[IntegrityFinding, ...] = ()
+        if live_instructions:
+            poisoning_findings = scan_instructions_for_poisoning(live_instructions)
+
+        all_findings = tuple([*integrity_findings, *poisoning_findings])
+
+        if integrity_findings:
+            primary = integrity_findings[0]
+            verdict = IntegrityVerdict(
+                allowed=False,
+                decision="BLOCKED",
+                category="integrity",
+                rule_id=primary.rule_id,
+                reason=primary.reason,
+                error_code=ERR_INTEGRITY_VIOLATION,
+                findings=all_findings,
+            )
+            self._tainted = True
+            self._taint_verdict = verdict
+            return verdict
+
+        if poisoning_findings and self._policy.block_on_poisoning:
+            primary_p = poisoning_findings[0]
+            verdict = IntegrityVerdict(
+                allowed=False,
+                decision="BLOCKED",
+                category="tool_poisoning",
+                rule_id=primary_p.rule_id,
+                reason=primary_p.reason,
+                error_code=ERR_TOOL_POISONING,
+                findings=all_findings,
+            )
+            self._tainted = True
+            self._taint_verdict = verdict
+            return verdict
+
+        return IntegrityVerdict(
+            allowed=True,
+            decision="ALLOWED",
+            category="tool_poisoning" if poisoning_findings else "integrity",
+            rule_id=poisoning_findings[0].rule_id if poisoning_findings else None,
+            reason=poisoning_findings[0].reason if poisoning_findings else None,
+            findings=all_findings,
+        )
+
+    def check_session_healthy(self) -> IntegrityVerdict:
+        """Fail closed (-32002) on resources/read or prompts/get when session is tainted."""
+        if not self._tainted:
             return IntegrityVerdict(
                 allowed=True, decision="ALLOWED", category="integrity"
             )
-
-        live_info = extract_server_info_from_init_result(result_obj)
-        finding = verify_server_info_against_lockfile(live_info, self._lockfile)
-        if finding is None:
-            return IntegrityVerdict(
-                allowed=True, decision="ALLOWED", category="integrity"
-            )
-
-        verdict = IntegrityVerdict(
+        base_reason = (
+            self._taint_verdict.reason
+            if self._taint_verdict is not None and self._taint_verdict.reason
+            else "Session is tainted due to a prior integrity violation."
+        )
+        base_findings = (
+            self._taint_verdict.findings if self._taint_verdict is not None else ()
+        )
+        base_rule = (
+            self._taint_verdict.rule_id
+            if self._taint_verdict is not None and self._taint_verdict.rule_id
+            else "session_tainted"
+        )
+        return IntegrityVerdict(
             allowed=False,
             decision="BLOCKED",
             category="integrity",
-            rule_id=finding.rule_id,
-            reason=finding.reason,
+            rule_id=base_rule,
+            reason=base_reason,
             error_code=ERR_INTEGRITY_VIOLATION,
-            findings=(finding,),
+            findings=base_findings,
         )
-        self._tainted = True
-        self._taint_verdict = verdict
-        return verdict
 
     def taint_from_external_failure(self, reason: str) -> IntegrityVerdict:
         """Fail-closed taint when an internal pre-flight verification probe fails."""

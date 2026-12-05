@@ -12,9 +12,13 @@ from mcp_gate import __version__
 from mcp_gate.errors import LockfileError, TransportError
 from mcp_gate.integrity.lockfile import (
     ServerInfo,
+    extract_instructions_from_init_result,
     extract_server_info_from_init_result,
 )
-from mcp_gate.integrity.scanner import scan_tool_for_poisoning
+from mcp_gate.integrity.scanner import (
+    scan_instructions_for_poisoning,
+    scan_tool_for_poisoning,
+)
 from mcp_gate.proxy.runner import MAX_PAGINATION_PAGES
 from mcp_gate.proxy.transport import (
     DEFAULT_MAX_FRAME_BYTES,
@@ -33,6 +37,7 @@ class DiscoveredCatalog:
     tools: tuple[JsonObject, ...]
     poisoning_findings: tuple[IntegrityFinding, ...]
     server_info: ServerInfo | None = None
+    instructions: str | None = None
 
 
 async def _read_matching_response(
@@ -107,6 +112,11 @@ async def discover_server_tools(
         init_result_obj = init_resp["result"]
         assert is_json_object(init_result_obj)
         discovered_server_info = extract_server_info_from_init_result(init_result_obj)
+        discovered_instructions, instr_malformed = (
+            extract_instructions_from_init_result(init_result_obj)
+        )
+        if instr_malformed is not None:
+            raise LockfileError(instr_malformed.reason)
 
         await transport.write_frame(
             {"jsonrpc": "2.0", "method": "notifications/initialized"}
@@ -114,6 +124,8 @@ async def discover_server_tools(
 
         all_tools: list[JsonObject] = []
         poisoning: list[IntegrityFinding] = []
+        if discovered_instructions:
+            poisoning.extend(scan_instructions_for_poisoning(discovered_instructions))
         cursor: str | None = None
 
         for page_idx in range(1, MAX_PAGINATION_PAGES + 1):
@@ -154,6 +166,7 @@ async def discover_server_tools(
                     tools=tuple(all_tools),
                     poisoning_findings=tuple(poisoning),
                     server_info=discovered_server_info,
+                    instructions=discovered_instructions,
                 )
             if not isinstance(raw_next, str):
                 raise LockfileError(
