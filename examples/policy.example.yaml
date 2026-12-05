@@ -1,4 +1,4 @@
-# mcp-gate v0.1.0 policy configuration
+# mcp-gate v0.1.1 policy configuration
 # Relative paths under `paths` resolve against the current working directory
 # (unless overridden programmatically via `base_dir`).
 version: "1"
@@ -71,7 +71,15 @@ taint:
   # Once any tool matching `untrusted_sources` executes in a session, subsequent
   # calls to `sensitive_sinks` are blocked fail-closed (-32001, taint_violation).
   untrusted_sources: []
+  # Example untrusted external data sources:
+  #   - "fetch_*"
+  #   - "web_search*"
+  #   - "read_issue*"
   sensitive_sinks: []
+  # Example privileged/exfiltration sinks:
+  #   - "send_email"
+  #   - "create_issue"
+  #   - "post_webhook*"
 
 integrity:
   block_on_poisoning: true

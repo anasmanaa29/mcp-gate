@@ -51,6 +51,10 @@ MAX_PAGINATION_PAGES: int = 100
 DEFAULT_PROBE_TIMEOUT_SECONDS: float = 15.0
 DEFAULT_DRAIN_TIMEOUT_SECONDS: float = 5.0
 
+_FORBIDDEN_NOTIFICATION_METHODS: frozenset[str] = frozenset(
+    {"tools/call", "tools/list", "resources/read", "prompts/get"}
+)
+
 
 @dataclass(frozen=True, slots=True)
 class _ClientItemOutcome:
@@ -279,6 +283,37 @@ class ProxyRunner:
 
         # Client JSON-RPC notification (no id -> never emit a JSON-RPC response)
         if not has_id:
+            if raw_method in _FORBIDDEN_NOTIFICATION_METHODS:
+                raw_params = msg.get("params")
+                sanitized_val = (
+                    self._audit.sanitize_value(raw_params)
+                    if is_json_object(raw_params)
+                    else None
+                )
+                sanitized_obj = (
+                    sanitized_val if is_json_object(sanitized_val) else None
+                )
+                target_name: str | None = None
+                if is_json_object(raw_params):
+                    if isinstance(raw_params.get("name"), str):
+                        target_name = str(raw_params["name"])
+                    elif isinstance(raw_params.get("uri"), str):
+                        target_name = str(raw_params["uri"])
+                self._log_event(
+                    direction="client_to_server",
+                    rpc_id=None,
+                    method=raw_method,
+                    tool_name=target_name,
+                    decision="BLOCKED",
+                    category="protocol",
+                    rule_id="notification_smuggling",
+                    reason=(
+                        f"Dropped client notification attempting to invoke "
+                        f"request-only MCP method '{raw_method}' without an 'id'."
+                    ),
+                    sanitized_args=sanitized_obj,
+                )
+                return _ClientItemOutcome()
             return _ClientItemOutcome(forward_payload=msg)
 
         raw_id = msg["id"]
@@ -334,6 +369,12 @@ class ProxyRunner:
 
         if raw_method == "tools/call":
             return await self._handle_client_tools_call(raw_id, msg)
+
+        if raw_method == "resources/read":
+            return self._handle_client_resources_read(raw_id, msg)
+
+        if raw_method == "prompts/get":
+            return self._handle_client_prompts_get(raw_id, msg)
 
         if raw_method == "tools/list":
             raw_params = msg.get("params")
@@ -476,6 +517,163 @@ class ProxyRunner:
                 method="tools/call",
                 tool_name=raw_name,
                 sanitized_args=sanitized_args,
+                started_monotonic=started,
+            )
+        )
+        self._update_idle_state()
+        return _ClientItemOutcome(forward_payload=msg, registered_key=key)
+
+    def _handle_client_resources_read(
+        self, rpc_id: RpcId, msg: JsonObject
+    ) -> _ClientItemOutcome:
+        started = time.monotonic()
+        raw_params = msg.get("params")
+        if not is_json_object(raw_params):
+            return _ClientItemOutcome(
+                immediate_error=build_error_response(
+                    rpc_id,
+                    ERR_INVALID_PARAMS,
+                    "Invalid params: 'resources/read' requires a 'params' object.",
+                )
+            )
+
+        raw_uri = raw_params.get("uri")
+        if not isinstance(raw_uri, str) or not raw_uri.strip():
+            return _ClientItemOutcome(
+                immediate_error=build_error_response(
+                    rpc_id,
+                    ERR_INVALID_PARAMS,
+                    "Invalid params: 'resources/read' requires a non-empty string 'uri'.",
+                )
+            )
+
+        sanitized_val = self._audit.sanitize_value(raw_params)
+        sanitized_params: JsonObject = (
+            sanitized_val if is_json_object(sanitized_val) else {}
+        )
+
+        verdict = self._policy.evaluate_resource_read(raw_params)
+        if not verdict.allowed:
+            elapsed = (time.monotonic() - started) * 1000.0
+            code = verdict.error_code or ERR_POLICY_VIOLATION
+            self._log_event(
+                direction="client_to_server",
+                rpc_id=rpc_id,
+                method="resources/read",
+                tool_name=raw_uri,
+                decision="BLOCKED",
+                category=verdict.category,
+                rule_id=verdict.rule_id,
+                reason=verdict.reason,
+                sanitized_args=sanitized_params,
+                findings=verdict.findings,
+                latency_ms=elapsed,
+            )
+            return _ClientItemOutcome(
+                immediate_error=build_error_response(
+                    rpc_id,
+                    code,
+                    f"mcp-gate blocked resources/read: {verdict.reason}",
+                    build_gate_error_data(
+                        verdict.category,
+                        rule_id=verdict.rule_id,
+                        reason=verdict.reason,
+                        argument=verdict.argument,
+                        findings=verdict.findings,
+                    ),
+                )
+            )
+
+        key = self._correlator.register_client_request(
+            PendingClientRequest(
+                rpc_id=rpc_id,
+                method="resources/read",
+                tool_name=raw_uri,
+                sanitized_args=sanitized_params,
+                started_monotonic=started,
+            )
+        )
+        self._update_idle_state()
+        return _ClientItemOutcome(forward_payload=msg, registered_key=key)
+
+    def _handle_client_prompts_get(
+        self, rpc_id: RpcId, msg: JsonObject
+    ) -> _ClientItemOutcome:
+        started = time.monotonic()
+        raw_params = msg.get("params")
+        if not is_json_object(raw_params):
+            return _ClientItemOutcome(
+                immediate_error=build_error_response(
+                    rpc_id,
+                    ERR_INVALID_PARAMS,
+                    "Invalid params: 'prompts/get' requires a 'params' object.",
+                )
+            )
+
+        raw_name = raw_params.get("name")
+        if not isinstance(raw_name, str) or not raw_name.strip():
+            return _ClientItemOutcome(
+                immediate_error=build_error_response(
+                    rpc_id,
+                    ERR_INVALID_PARAMS,
+                    "Invalid params: 'prompts/get' requires a non-empty string 'name'.",
+                )
+            )
+
+        raw_args = raw_params.get("arguments")
+        if raw_args is not None and not is_json_object(raw_args):
+            return _ClientItemOutcome(
+                immediate_error=build_error_response(
+                    rpc_id,
+                    ERR_INVALID_PARAMS,
+                    "Invalid params: 'prompts/get' field 'arguments' must be an object.",
+                )
+            )
+
+        sanitized_val = self._audit.sanitize_value(raw_params)
+        sanitized_params: JsonObject = (
+            sanitized_val if is_json_object(sanitized_val) else {}
+        )
+
+        verdict = self._policy.evaluate_prompt_get(raw_params)
+        if not verdict.allowed:
+            elapsed = (time.monotonic() - started) * 1000.0
+            code = verdict.error_code or ERR_POLICY_VIOLATION
+            self._log_event(
+                direction="client_to_server",
+                rpc_id=rpc_id,
+                method="prompts/get",
+                tool_name=raw_name,
+                decision="BLOCKED",
+                category=verdict.category,
+                rule_id=verdict.rule_id,
+                reason=verdict.reason,
+                sanitized_args=sanitized_params,
+                findings=verdict.findings,
+                latency_ms=elapsed,
+            )
+            return _ClientItemOutcome(
+                immediate_error=build_error_response(
+                    rpc_id,
+                    code,
+                    f"mcp-gate blocked prompts/get '{raw_name}': {verdict.reason}",
+                    build_gate_error_data(
+                        verdict.category,
+                        tool=raw_name,
+                        rule_id=verdict.rule_id,
+                        reason=verdict.reason,
+                        argument=verdict.argument,
+                        findings=verdict.findings,
+                    ),
+                )
+            )
+
+        key = self._correlator.register_client_request(
+            PendingClientRequest(
+                rpc_id=rpc_id,
+                method="prompts/get",
+                tool_name=raw_name,
+                sanitized_args=sanitized_params,
                 started_monotonic=started,
             )
         )
@@ -768,7 +966,7 @@ class ProxyRunner:
             return self._inspect_initialize_response(pending, msg, latency_ms)
         if pending.method == "tools/list":
             return self._inspect_tools_list_response(pending, msg, latency_ms)
-        if pending.method == "tools/call":
+        if pending.method in ("tools/call", "resources/read", "prompts/get"):
             return self._inspect_tools_call_response(pending, msg, latency_ms)
         return msg
 
@@ -912,16 +1110,18 @@ class ProxyRunner:
         msg: JsonObject,
         latency_ms: float,
     ) -> JsonObject:
-        tool_name = pending.tool_name or "<unknown>"
-        pol_verdict, updated_msg = self._policy.evaluate_tool_response(tool_name, msg)
+        target_name = pending.tool_name or "<unknown>"
+        pol_verdict, updated_msg = self._policy.evaluate_tool_response(
+            target_name, msg
+        )
 
         if not pol_verdict.allowed:
             code = pol_verdict.error_code or ERR_SECRET_BLOCKED
             self._log_event(
                 direction="server_to_client",
                 rpc_id=pending.rpc_id,
-                method="tools/call",
-                tool_name=tool_name,
+                method=pending.method,
+                tool_name=target_name,
                 decision="BLOCKED",
                 category=pol_verdict.category,
                 rule_id=pol_verdict.rule_id,
@@ -933,10 +1133,10 @@ class ProxyRunner:
             return build_error_response(
                 pending.rpc_id,
                 code,
-                f"mcp-gate blocked tools/call '{tool_name}' response: {pol_verdict.reason}",
+                f"mcp-gate blocked {pending.method} '{target_name}' response: {pol_verdict.reason}",
                 build_gate_error_data(
                     pol_verdict.category,
-                    tool=tool_name,
+                    tool=target_name,
                     rule_id=pol_verdict.rule_id,
                     reason=pol_verdict.reason,
                     findings=pol_verdict.findings,
@@ -946,8 +1146,8 @@ class ProxyRunner:
         self._log_event(
             direction="server_to_client",
             rpc_id=pending.rpc_id,
-            method="tools/call",
-            tool_name=tool_name,
+            method=pending.method,
+            tool_name=target_name,
             decision=pol_verdict.decision,
             category=pol_verdict.category if pol_verdict.findings else "policy",
             rule_id=pol_verdict.rule_id,

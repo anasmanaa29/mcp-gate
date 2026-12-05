@@ -32,8 +32,10 @@ class ToolAccessPolicy:
                 error_code=ERR_POLICY_VIOLATION,
             )
 
+        norm_name = tool_name.lower()
+
         for pattern in self._policy.denylist:
-            if fnmatchcase(tool_name, pattern):
+            if fnmatchcase(norm_name, pattern.lower()):
                 return PolicyVerdict(
                     allowed=False,
                     decision="BLOCKED",
@@ -45,7 +47,7 @@ class ToolAccessPolicy:
 
         if self._policy.allowlist is not None:
             for pattern in self._policy.allowlist:
-                if fnmatchcase(tool_name, pattern):
+                if fnmatchcase(norm_name, pattern.lower()):
                     return PolicyVerdict(
                         allowed=True,
                         decision="ALLOWED",

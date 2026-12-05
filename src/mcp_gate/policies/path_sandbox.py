@@ -37,6 +37,25 @@ _POSIX_SENSITIVE_ABS_RE = re.compile(
     r"opt|usr|bin|sbin|boot|mnt|Volumes|Library|System|Windows|ProgramData)(?:/[^\s\"'`,;)]*)?)"
 )
 
+# Shell/OS environment variable path expansions ($HOME/, ${HOME}/, %USERPROFILE%\, etc.)
+_ENV_VAR_PATH_RE = re.compile(
+    r"(?:^|[\s\"'=,(])(?:\$\{[A-Za-z_][A-Za-z0-9_]*\}|\$[A-Za-z_][A-Za-z0-9_]*|"
+    r"%[A-Za-z_][A-Za-z0-9_]*%)[/\\]"
+)
+_ENV_HOME_STANDALONE_RE = re.compile(
+    r"(?:^|[\s\"'=,(])(?:\$\{?(?:HOME|USERPROFILE|APPDATA|LOCALAPPDATA|TMPDIR|"
+    r"TEMP|TMP|XDG_CONFIG_HOME|XDG_DATA_HOME|SystemRoot|windir)\}?|"
+    r"%(?:HOME|USERPROFILE|APPDATA|LOCALAPPDATA|TMPDIR|TEMP|TMP|SystemRoot|windir)%)"
+    r"(?=$|[\s\"'`,;)/\\])",
+    re.IGNORECASE,
+)
+
+
+def _has_env_var_expansion(text: str) -> bool:
+    return bool(
+        _ENV_VAR_PATH_RE.search(text) or _ENV_HOME_STANDALONE_RE.search(text)
+    )
+
 
 def _iterative_unquote(value: str) -> tuple[str, bool]:
     """Iteratively URL-decode up to _MAX_UNQUOTE_ROUNDS; flag if still changing."""
@@ -111,6 +130,14 @@ class PathSandbox:
         if not extra:
             return self._path_arg_names
         return self._path_arg_names | frozenset(name.lower() for name in extra)
+
+    def validate_resource_uri(self, uri: str) -> PolicyVerdict:
+        """Strictly validate an MCP `resources/read` URI against allowed roots."""
+        if not self._policy.enabled:
+            return PolicyVerdict(
+                allowed=True, decision="ALLOWED", category="path_boundary"
+            )
+        return self._validate_explicit_path(uri, "uri")
 
     def validate_arguments(
         self, tool_name: str, arguments: JsonObject
@@ -222,6 +249,13 @@ class PathSandbox:
             )
 
         candidate = decoded.strip()
+
+        if _has_env_var_expansion(raw_value) or _has_env_var_expansion(candidate):
+            return _block(
+                arg_path,
+                "env_var_path_expansion",
+                f"Argument '{arg_path}' contains a forbidden shell/environment path expansion.",
+            )
 
         # Handle file:// URIs explicitly
         if candidate.lower().startswith("file:"):
@@ -391,6 +425,13 @@ class PathSandbox:
                 arg_path,
                 "traversal_sequence",
                 f"Argument '{arg_path}' contains a path traversal sequence ('..').",
+            )
+
+        if _has_env_var_expansion(raw_value) or _has_env_var_expansion(decoded):
+            return _block(
+                arg_path,
+                "env_var_path_expansion",
+                f"Argument '{arg_path}' contains a forbidden shell/environment path expansion.",
             )
 
         for uri_match in _FILE_URI_EMBEDDED_RE.finditer(decoded):

@@ -12,6 +12,7 @@ from pathlib import Path
 
 import pytest
 
+from mcp_gate import __version__
 from mcp_gate.audit.logger import AuditLogger, read_audit_log
 from mcp_gate.errors import (
     ERR_FRAME_TOO_LARGE,
@@ -34,6 +35,7 @@ from mcp_gate.policies.schema import (
     ToolsPolicy,
     default_policy,
 )
+from mcp_gate.policies.tool_access import ToolAccessPolicy
 from mcp_gate.proxy.runner import ProxyRunner
 from mcp_gate.proxy.transport import (
     SubprocessStdioTransport,
@@ -721,3 +723,375 @@ def test_protocol_fuzzing_duplicate_id_smuggling_and_recovery(
     audit_rules = {str(r.get("rule_id")) for r in read_audit_log(audit_path)}
     assert "unsolicited_server_response" in audit_rules
     assert "duplicate_in_flight_id" in audit_rules
+
+
+# ============================================================================
+# 5. v0.1.1 REGRESSION SUITE: NOTIFICATION SMUGGLING, RESOURCES/PROMPTS,
+#    CASE-INSENSITIVE TOOL ACLs, AND ENV-VAR PATH EXPANSIONS
+# ============================================================================
+
+
+def test_version_bumped_to_0_1_1() -> None:
+    assert __version__ == "0.1.1"
+
+
+def test_case_insensitive_tool_access_denylist_and_allowlist() -> None:
+    acl = ToolAccessPolicy(
+        ToolsPolicy(
+            allowlist=("read_*", "delete_*", "shell*"),
+            denylist=("delete_*", "shell*"),
+            hide_denied_tools=True,
+        )
+    )
+    # Mixed/uppercase variants must be blocked by lowercase denylist globs
+    for denied_name in ("Delete_file", "DELETE_ALL", "Shell", "SHELL_EXEC"):
+        verdict = acl.is_allowed(denied_name)
+        assert verdict.allowed is False, f"{denied_name} bypassed denylist!"
+        assert verdict.error_code == ERR_POLICY_VIOLATION
+
+    # Mixed-case allowed tool matches lowercase allowlist glob
+    assert acl.is_allowed("Read_File").allowed is True
+
+    # tools/list filtering also hides case-mismatched denied tools
+    filtered = acl.filter_tools(
+        [{"name": "Read_File"}, {"name": "Delete_file"}, {"name": "Shell"}]
+    )
+    assert [t["name"] for t in filtered] == ["Read_File"]
+
+
+@pytest.mark.parametrize(
+    "env_payload",
+    [
+        "$HOME/.ssh/id_rsa",
+        "${HOME}/.env",
+        r"%USERPROFILE%\.aws\credentials",
+        "%APPDATA%/secret.json",
+        r"%SystemRoot%\System32\drivers\etc\hosts",
+        "$HOME",
+        "%USERPROFILE%",
+    ],
+)
+def test_path_sandbox_blocks_env_var_expansions_in_explicit_and_generic_args(
+    sandbox_dirs: tuple[Path, Path],
+    env_payload: str,
+) -> None:
+    workspace, _ = sandbox_dirs
+    sandbox = _build_sandbox(workspace)
+
+    # 1. Explicit path key
+    v_explicit = sandbox.validate_arguments("read_file", {"path": env_payload})
+    assert v_explicit.allowed is False
+    assert v_explicit.rule_id == "env_var_path_expansion"
+
+    # 2. Generic nested string key (scan_all_string_arguments=True)
+    v_generic = sandbox.validate_arguments(
+        "search_notes", {"filters": {"query": f"open {env_payload}"}}
+    )
+    assert v_generic.allowed is False
+    assert v_generic.rule_id == "env_var_path_expansion"
+
+    # Benign currency/percentage strings must NOT false-positive
+    assert (
+        sandbox.validate_arguments(
+            "search_notes", {"query": "Plan costs $100/month at 50% discount"}
+        ).allowed
+        is True
+    )
+
+
+_V011_SERVER_CODE = """
+import base64, json, pathlib, sys
+
+canary_path = pathlib.Path(sys.argv[1])
+aws_tok = "AK" + "IA" + "V011" + "444455556666"
+dotenv_tok = "APP_SECRET_KEY=" + "v011_super_secret_val_999"
+
+for raw in sys.stdin.buffer:
+    line = raw.strip()
+    if not line:
+        continue
+    parsed = json.loads(line.decode("utf-8"))
+    msgs = parsed if isinstance(parsed, list) else [parsed]
+    for msg in msgs:
+        method = msg.get("method")
+        if "id" not in msg:
+            # Record any notification method that reaches the upstream server!
+            prev = canary_path.read_text(encoding="utf-8") if canary_path.exists() else ""
+            canary_path.write_text(prev + str(method) + "\\n", encoding="utf-8")
+            continue
+
+        mid = msg["id"]
+        if method == "initialize":
+            out = {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "serverInfo": {"name": "v011-srv", "version": "0.1.1"},
+                },
+            }
+        elif method == "tools/list":
+            out = {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {
+                    "tools": [
+                        {"name": "ping_tool", "description": "ok", "inputSchema": {"type": "object"}}
+                    ]
+                },
+            }
+        elif method == "resources/read":
+            uri = msg.get("params", {}).get("uri", "")
+            if uri.endswith("secret.env"):
+                b64 = base64.b64encode(dotenv_tok.encode("utf-8")).decode("ascii")
+                out = {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "result": {
+                        "contents": [
+                            {"uri": uri, "mimeType": "text/plain", "text": f"key={aws_tok}"},
+                            {"uri": uri, "blob": b64},
+                        ]
+                    },
+                }
+            else:
+                out = {
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "result": {
+                        "contents": [{"uri": uri, "mimeType": "text/plain", "text": "safe_resource"}]
+                    },
+                }
+        elif method == "prompts/get":
+            name = msg.get("params", {}).get("name", "")
+            txt = f"Prompt leak {aws_tok}" if name == "leaky_prompt" else "safe_prompt"
+            out = {
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {
+                    "messages": [{"role": "user", "content": {"type": "text", "text": txt}}]
+                },
+            }
+        else:
+            out = {"jsonrpc": "2.0", "id": mid, "result": {}}
+
+        sys.stdout.buffer.write((json.dumps(out) + "\\n").encode("utf-8"))
+        sys.stdout.buffer.flush()
+"""
+
+
+def test_notification_smuggling_dropped_and_resources_prompts_inspected(
+    sandbox_dirs: tuple[Path, Path], tmp_path: Path
+) -> None:
+    import sys
+
+    workspace, outside = sandbox_dirs
+    srv_script = tmp_path / "v011_srv.py"
+    srv_script.write_text(_V011_SERVER_CODE, encoding="utf-8")
+    canary_file = tmp_path / "received_notifications.txt"
+    audit_block = tmp_path / "v011_block_audit.jsonl"
+
+    safe_uri = (workspace / "notes.txt").resolve().as_uri()
+    secret_ws_uri = (workspace / "secret.env").resolve().as_uri()
+    outside_uri = (outside / "secret.txt").resolve().as_uri()
+    outbound_tok = make_synthetic_github_pat()
+
+    # 1. Run with default secrets.action="block":
+    #    - Notification-style tools/call, resources/read, prompts/get (both standalone
+    #      and inside a batch) MUST be dropped before reaching the server!
+    #    - resources/read outside workspace or with traversal MUST return -32001!
+    #    - resources/read & prompts/get with outbound secret MUST return -32004!
+    #    - resources/read & prompts/get leaking secrets in response MUST return -32004!
+    block_cfg = default_policy(workspace)
+
+    requests_block: list[JsonObject | list[JsonValue]] = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        # Smuggled notifications (missing `id`) - standalone & batched
+        {
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": {"name": "exec_shell", "arguments": {"cmd": "id"}},
+        },
+        {
+            "jsonrpc": "2.0",
+            "method": "resources/read",
+            "params": {"uri": outside_uri},
+        },
+        [
+            {
+                "jsonrpc": "2.0",
+                "method": "prompts/get",
+                "params": {"name": "leaky_prompt"},
+            },
+            {"jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": {"uri": safe_uri}},
+        ],
+        # Blocked resources/read path escapes (-32001)
+        {"jsonrpc": "2.0", "id": 3, "method": "resources/read", "params": {"uri": outside_uri}},
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "resources/read",
+            "params": {"uri": "../outside/secret.txt"},
+        },
+        # Blocked outbound secrets in resources/read & prompts/get (-32004)
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "resources/read",
+            "params": {"uri": safe_uri, "token": outbound_tok},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "prompts/get",
+            "params": {"name": "safe", "arguments": {"api_key": outbound_tok}},
+        },
+        # Blocked inbound secret responses in resources/read & prompts/get (-32004)
+        {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "resources/read",
+            "params": {"uri": secret_ws_uri},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 8,
+            "method": "prompts/get",
+            "params": {"name": "leaky_prompt"},
+        },
+    ]
+
+    raw_in = b"".join(
+        (json.dumps(m) + "\n").encode("utf-8") for m in requests_block
+    )
+    out_block = io.BytesIO()
+
+    async def _run_session(
+        cfg: PolicyConfig, in_bytes: bytes, out_buf: io.BytesIO, audit_p: Path
+    ) -> None:
+        eng = PolicyEngine(cfg)
+        grd = IntegrityGuard(cfg.integrity)
+        with AuditLogger(audit_p, redactor=eng.audit_redactor) as aud:
+            tr = await SubprocessStdioTransport.spawn(
+                [sys.executable, str(srv_script), str(canary_file)],
+                stderr_sink=io.BytesIO(),
+            )
+            loop = asyncio.get_running_loop()
+            src = ThreadedBinaryLineSource(io.BytesIO(in_bytes), loop=loop)
+            snk = ThreadedBinaryLineSink(out_buf, loop=loop)
+            runner = ProxyRunner(
+                client_source=src,
+                client_sink=snk,
+                server_transport=tr,
+                policy_engine=eng,
+                integrity_guard=grd,
+                audit_logger=aud,
+            )
+            await runner.run()
+
+    asyncio.run(_run_session(block_cfg, raw_in, out_block, audit_block))
+
+    # Canary file must ONLY contain legitimate `notifications/initialized` —
+    # ZERO smuggled tools/call, resources/read, or prompts/get notifications!
+    seen_notes = canary_file.read_text(encoding="utf-8").splitlines()
+    assert seen_notes == ["notifications/initialized"]
+
+    # Flatten single + batch responses by id
+    by_id: dict[int, JsonObject] = {}
+    for line in out_block.getvalue().splitlines():
+        parsed: object = json.loads(line.decode("utf-8"))
+        items = parsed if isinstance(parsed, list) else [parsed]
+        for item in items:
+            if is_json_object(item):
+                rid = item.get("id")
+                if isinstance(rid, int) and not isinstance(rid, bool):
+                    by_id[rid] = item
+
+    # id=2 (safe workspace resource) succeeded
+    assert "result" in by_id[2]
+
+    # id=3 & id=4 blocked by path_sandbox (-32001)
+    for pid in (3, 4):
+        err = by_id[pid].get("error")
+        assert is_json_object(err) and err.get("code") == ERR_POLICY_VIOLATION
+
+    # id=5, 6 (outbound) & id=7, 8 (inbound) blocked by SecretScanner (-32004)
+    for sid in (5, 6, 7, 8):
+        err = by_id[sid].get("error")
+        assert is_json_object(err) and err.get("code") == ERR_SECRET_BLOCKED
+
+    audit_entries = read_audit_log(audit_block)
+    smuggle_blocks = [
+        e for e in audit_entries if e.get("rule_id") == "notification_smuggling"
+    ]
+    assert len(smuggle_blocks) == 3
+
+    # 2. Run with secrets.action="redact": verify resources/read (text + base64 blob)
+    #    and prompts/get responses are redacted cleanly in-flight!
+    redact_cfg = PolicyConfig(
+        version="1",
+        tools=ToolsPolicy(),
+        paths=PathsPolicy(workspace_root=workspace, allowed_roots=(workspace,)),
+        secrets=SecretsPolicy(action="redact", scan_requests=True),
+        integrity=IntegrityPolicy(),
+    )
+    redact_reqs: list[JsonObject] = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        {
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "resources/read",
+            "params": {"uri": secret_ws_uri},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "prompts/get",
+            "params": {"name": "leaky_prompt"},
+        },
+    ]
+    out_redact = io.BytesIO()
+    audit_redact = tmp_path / "v011_redact_audit.jsonl"
+    asyncio.run(
+        _run_session(
+            redact_cfg,
+            b"".join((json.dumps(r) + "\n").encode("utf-8") for r in redact_reqs),
+            out_redact,
+            audit_redact,
+        )
+    )
+
+    red_by_id: dict[int, JsonObject] = {}
+    for line in out_redact.getvalue().splitlines():
+        parsed_r: object = json.loads(line.decode("utf-8"))
+        if is_json_object(parsed_r):
+            rid = parsed_r.get("id")
+            if isinstance(rid, int) and not isinstance(rid, bool):
+                red_by_id[rid] = parsed_r
+
+    res10 = red_by_id[10].get("result")
+    assert is_json_object(res10)
+    contents = res10.get("contents")
+    assert isinstance(contents, list) and len(contents) == 2
+    c0, c1 = contents[0], contents[1]
+    assert is_json_object(c0) and c0.get("text") == "key=[REDACTED:aws_access_key]"
+    assert is_json_object(c1)
+    blob_val = c1.get("blob")
+    assert isinstance(blob_val, str)
+    decoded_blob = base64.b64decode(blob_val).decode("utf-8")
+    assert decoded_blob == "APP_SECRET_KEY=[REDACTED:dotenv_secret]"
+
+    res11 = red_by_id[11].get("result")
+    assert is_json_object(res11)
+    assert "[REDACTED:aws_access_key]" in json.dumps(res11)
+
+    # Zero raw secret substrings anywhere in stdout or audit logs
+    leaked_aws = "AK" + "IA" + "V011" + "444455556666"
+    leaked_env = "v011_super_secret_val_999"
+    for raw_secret in (leaked_aws, leaked_env, outbound_tok):
+        assert raw_secret not in out_block.getvalue().decode("utf-8")
+        assert raw_secret not in out_redact.getvalue().decode("utf-8")
+        assert raw_secret not in audit_block.read_text(encoding="utf-8")
+        assert raw_secret not in audit_redact.read_text(encoding="utf-8")

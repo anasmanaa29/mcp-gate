@@ -89,6 +89,53 @@ class PolicyEngine:
             rule_id=access_verdict.rule_id,
         )
 
+    def evaluate_resource_read(self, params: JsonObject) -> PolicyVerdict:
+        """Enforce path_sandbox on `params.uri` and outbound secret scanning on `resources/read`."""
+        raw_uri = params.get("uri")
+        if isinstance(raw_uri, str):
+            uri_verdict = self._path_sandbox.validate_resource_uri(raw_uri)
+            if not uri_verdict.allowed:
+                return uri_verdict
+
+        args_verdict = self._path_sandbox.validate_arguments("resources/read", params)
+        if not args_verdict.allowed:
+            return args_verdict
+
+        return self._evaluate_outbound_secrets("resources/read", params)
+
+    def evaluate_prompt_get(self, params: JsonObject) -> PolicyVerdict:
+        """Enforce path_sandbox and outbound secret scanning on `prompts/get` params."""
+        args_verdict = self._path_sandbox.validate_arguments("prompts/get", params)
+        if not args_verdict.allowed:
+            return args_verdict
+
+        return self._evaluate_outbound_secrets("prompts/get", params)
+
+    def _evaluate_outbound_secrets(
+        self, target_label: str, payload: JsonObject
+    ) -> PolicyVerdict:
+        if self._config.secrets.enabled and self._config.secrets.scan_requests:
+            outbound_scan = self._secret_scanner.scan_and_transform(payload)
+            if outbound_scan.matched_rule_ids:
+                findings = outbound_scan.matched_rule_ids
+                return PolicyVerdict(
+                    allowed=False,
+                    decision="BLOCKED",
+                    category="secret_leak",
+                    rule_id=findings[0],
+                    reason=(
+                        f"Outbound parameters to '{target_label}' blocked due to "
+                        f"detected secret pattern(s): {', '.join(findings)}."
+                    ),
+                    error_code=ERR_SECRET_BLOCKED,
+                    findings=findings,
+                )
+        return PolicyVerdict(
+            allowed=True,
+            decision="ALLOWED",
+            category="policy",
+        )
+
     def evaluate_tool_response(
         self, tool_name: str, response_obj: JsonObject
     ) -> tuple[PolicyVerdict, JsonObject]:

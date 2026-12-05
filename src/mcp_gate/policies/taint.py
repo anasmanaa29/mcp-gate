@@ -27,14 +27,16 @@ class SessionTaintTracker:
         return self._source_tool
 
     def _match_sink(self, tool_name: str) -> str | None:
+        norm = tool_name.lower()
         for pattern in self._policy.sensitive_sinks:
-            if fnmatchcase(tool_name, pattern):
+            if fnmatchcase(norm, pattern.lower()):
                 return pattern
         return None
 
     def _match_source(self, tool_name: str) -> str | None:
+        norm = tool_name.lower()
         for pattern in self._policy.untrusted_sources:
-            if fnmatchcase(tool_name, pattern):
+            if fnmatchcase(norm, pattern.lower()):
                 return pattern
         return None
 

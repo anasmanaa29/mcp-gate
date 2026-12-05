@@ -277,12 +277,17 @@ class SecretScanner:
             if isinstance(node, dict):
                 out: JsonObject = {}
                 is_resource_container = node.get("type") == "resource"
+                has_resource_uri = isinstance(node.get("uri"), str)
                 for key, val in node.items():
                     clean_key, k_rules, k_block = self.redact_text(key)
                     if k_rules:
                         _record(k_rules, k_block)
                         modified_flag[0] = True
-                    if parent_is_resource and key == "blob" and isinstance(val, str):
+                    if (
+                        (parent_is_resource or has_resource_uri)
+                        and key == "blob"
+                        and isinstance(val, str)
+                    ):
                         out[clean_key] = self._scan_base64_blob(
                             val, _record, modified_flag
                         )

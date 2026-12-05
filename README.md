@@ -153,6 +153,7 @@ Wrap any existing `npx`, `uvx`, or `python` MCP server entry in `.mcp.json`, `cl
   - **Accidental or protocol-level secret leakage** in MCP tool responses, structured outputs, error traces, and notifications.
 - **What `mcp-gate` does NOT protect against (Non-Goals)**:
   - **Malicious server code bypassing MCP via direct OS syscalls**: Once a child MCP server process is spawned and receives an allowed `tools/call`, `mcp-gate` cannot stop native code inside that server from opening raw network sockets or reading arbitrary files directly via OS syscalls without reporting them over MCP.
+  - **Arbitrary custom secret encodings or split-channel obfuscation**: Built-in secret detection inspects plaintext and UTF-8 decodable base64 spans; it cannot detect secrets deliberately transformed with custom encodings (e.g., hex, reversed strings, URL-encoded payloads, compression/encryption) or split character-by-character across multiple fields or calls.
   - **Defense-in-depth recommendation**: For untrusted third-party MCP server binaries or unverified packages, pair `mcp-gate` with OS-level isolation (Docker/Podman containers with read-only bind mounts and `--network none`, bubblewrap, Firecracker microVMs, or macOS Seatbelt profiles).
 
 ---
@@ -200,11 +201,11 @@ integrity:
 
 ## Scope & Roadmap
 
-- **v0.1.0 (Current)**: Secures local `stdio` JSON-RPC 2.0 MCP servers across Linux, macOS, and Windows (including JSON-RPC batch arrays, multi-page `nextCursor` pagination, `.mcp.json` verification, and secret-safe `audit.jsonl` telemetry).
+- **v0.1.1 (Current)**: Secures local `stdio` JSON-RPC 2.0 MCP servers across Linux, macOS, and Windows — inspecting `tools/list`, `tools/call`, `resources/read`, and `prompts/get` (including JSON-RPC batch arrays, multi-page `nextCursor` pagination, `.mcp.json` verification, and secret-safe `audit.jsonl` telemetry).
 - **v0.2.0 (Planned)**:
   - **Streamable HTTP and legacy SSE transport proxy** for remote MCP servers.
   - **Response Size / Token-Bloat Guard** to cap per-call response bytes/tokens and prevent context-window DoS or runaway token spend.
-  - Per-tool JSON Schema argument constraint validation (`maxLength`, numeric bounds, regex patterns) and `resources/read` URI policies.
+  - Per-tool JSON Schema argument constraint validation (`maxLength`, numeric bounds, regex patterns).
 
 ---
 
