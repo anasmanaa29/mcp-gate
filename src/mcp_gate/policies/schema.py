@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -14,6 +15,9 @@ from mcp_gate.errors import PolicyConfigError
 from mcp_gate.types import SecretAction
 
 SUPPORTED_POLICY_VERSION = "1"
+
+DEFAULT_ALLOWED_RESOURCE_SCHEMES: tuple[str, ...] = ("file",)
+_URI_SCHEME_NAME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*$")
 
 DEFAULT_PATH_ARG_NAMES: tuple[str, ...] = (
     "path",
@@ -50,7 +54,7 @@ DEFAULT_BUILTIN_SECRETS: tuple[str, ...] = (
 BUILTIN_SECRET_IDS: frozenset[str] = frozenset(DEFAULT_BUILTIN_SECRETS)
 
 _TOP_LEVEL_KEYS: frozenset[str] = frozenset(
-    {"version", "tools", "paths", "secrets", "integrity", "taint"}
+    {"version", "tools", "paths", "resources", "secrets", "integrity", "taint"}
 )
 _TOOLS_KEYS: frozenset[str] = frozenset({"allowlist", "denylist", "hide_denied_tools"})
 _PATHS_KEYS: frozenset[str] = frozenset(
@@ -58,11 +62,13 @@ _PATHS_KEYS: frozenset[str] = frozenset(
         "enabled",
         "workspace_root",
         "allowed_roots",
+        "allow_broad_roots",
         "path_arg_names",
         "tool_path_args",
         "scan_all_string_arguments",
     }
 )
+_RESOURCES_KEYS: frozenset[str] = frozenset({"allowed_schemes"})
 _SECRETS_KEYS: frozenset[str] = frozenset(
     {"enabled", "action", "scan_requests", "builtins", "custom_patterns"}
 )
@@ -73,12 +79,55 @@ _INTEGRITY_KEYS: frozenset[str] = frozenset(
     {"block_on_poisoning", "pin_session_tools", "allow_unpinned_tools"}
 )
 _TAINT_KEYS: frozenset[str] = frozenset(
-    {"enabled", "untrusted_sources", "sensitive_sinks"}
+    {
+        "enabled",
+        "untrusted_sources",
+        "sensitive_sinks",
+        "taint_on_resources_read",
+        "untrusted_resource_uris",
+    }
 )
 
 
 def _empty_tool_path_args() -> Mapping[str, tuple[str, ...]]:
     return MappingProxyType({})
+
+
+def _is_filesystem_root(resolved: Path) -> bool:
+    if resolved.parent == resolved:
+        return True
+    if str(resolved) == "/":
+        return True
+    if resolved.anchor:
+        try:
+            if os.path.normcase(str(resolved)) == os.path.normcase(
+                str(Path(resolved.anchor).resolve())
+            ):
+                return True
+        except OSError:
+            pass
+    return False
+
+
+def _is_user_home_root(resolved: Path) -> bool:
+    try:
+        home_resolved = Path.home().resolve()
+    except (OSError, RuntimeError):
+        return False
+    return os.path.normcase(str(resolved)) == os.path.normcase(str(home_resolved))
+
+
+def _validate_not_broad_root(resolved: Path, field_name: str) -> None:
+    if _is_filesystem_root(resolved):
+        raise PolicyConfigError(
+            f"Broad filesystem root '{resolved}' in '{field_name}' is forbidden by default "
+            f"(set 'paths.allow_broad_roots: true' to explicitly permit it)."
+        )
+    if _is_user_home_root(resolved):
+        raise PolicyConfigError(
+            f"User home directory '{resolved}' in '{field_name}' is forbidden by default "
+            f"(set 'paths.allow_broad_roots: true' to explicitly permit it)."
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -99,11 +148,19 @@ class PathsPolicy:
     allowed_roots: tuple[Path, ...] = field(
         default_factory=lambda: (Path.cwd().resolve(),)
     )
+    allow_broad_roots: bool = False
     path_arg_names: tuple[str, ...] = DEFAULT_PATH_ARG_NAMES
     tool_path_args: Mapping[str, tuple[str, ...]] = field(
         default_factory=_empty_tool_path_args
     )
     scan_all_string_arguments: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class ResourcesPolicy:
+    """Allowed URI schemes for MCP resources/read requests."""
+
+    allowed_schemes: tuple[str, ...] = DEFAULT_ALLOWED_RESOURCE_SCHEMES
 
 
 @dataclass(frozen=True, slots=True)
@@ -143,6 +200,8 @@ class TaintPolicy:
     enabled: bool = True
     untrusted_sources: tuple[str, ...] = ()
     sensitive_sinks: tuple[str, ...] = ()
+    taint_on_resources_read: bool = False
+    untrusted_resource_uris: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,18 +214,30 @@ class PolicyConfig:
     secrets: SecretsPolicy
     integrity: IntegrityPolicy
     taint: TaintPolicy = field(default_factory=TaintPolicy)
+    resources: ResourcesPolicy = field(default_factory=ResourcesPolicy)
 
 
-def default_policy(workspace_root: Path | None = None) -> PolicyConfig:
+def default_policy(
+    workspace_root: Path | None = None,
+    *,
+    allow_broad_roots: bool = False,
+) -> PolicyConfig:
     """Return a fail-closed default PolicyConfig anchored to workspace_root (or CWD)."""
     root = (workspace_root or Path.cwd()).resolve()
+    if not allow_broad_roots:
+        _validate_not_broad_root(root, "paths.workspace_root")
     return PolicyConfig(
         version=SUPPORTED_POLICY_VERSION,
         tools=ToolsPolicy(),
-        paths=PathsPolicy(workspace_root=root, allowed_roots=(root,)),
+        paths=PathsPolicy(
+            workspace_root=root,
+            allowed_roots=(root,),
+            allow_broad_roots=allow_broad_roots,
+        ),
         secrets=SecretsPolicy(),
         integrity=IntegrityPolicy(),
         taint=TaintPolicy(),
+        resources=ResourcesPolicy(),
     )
 
 
@@ -268,6 +339,12 @@ def _parse_paths_section(raw: object, base_dir: Path) -> PathsPolicy:
     if "enabled" in data:
         enabled = _require_bool(data["enabled"], "paths.enabled")
 
+    allow_broad_roots = False
+    if "allow_broad_roots" in data:
+        allow_broad_roots = _require_bool(
+            data["allow_broad_roots"], "paths.allow_broad_roots"
+        )
+
     workspace_root = base_dir.resolve()
     if "workspace_root" in data:
         ws_str = _require_str(data["workspace_root"], "paths.workspace_root")
@@ -284,6 +361,11 @@ def _parse_paths_section(raw: object, base_dir: Path) -> PathsPolicy:
         raise PolicyConfigError(
             "Field 'paths.allowed_roots' cannot be empty when paths.enabled is true."
         )
+
+    if enabled and not allow_broad_roots:
+        _validate_not_broad_root(workspace_root, "paths.workspace_root")
+        for idx, root_item in enumerate(allowed_roots):
+            _validate_not_broad_root(root_item, f"paths.allowed_roots[{idx}]")
 
     path_arg_names = DEFAULT_PATH_ARG_NAMES
     if "path_arg_names" in data:
@@ -309,10 +391,39 @@ def _parse_paths_section(raw: object, base_dir: Path) -> PathsPolicy:
         enabled=enabled,
         workspace_root=workspace_root,
         allowed_roots=allowed_roots,
+        allow_broad_roots=allow_broad_roots,
         path_arg_names=path_arg_names,
         tool_path_args=MappingProxyType(tool_path_args_dict),
         scan_all_string_arguments=scan_all,
     )
+
+
+def _parse_resources_section(raw: object) -> ResourcesPolicy:
+    data = _require_mapping(raw, "resources")
+    _check_unknown_keys(data, _RESOURCES_KEYS, "resources")
+
+    allowed_schemes = DEFAULT_ALLOWED_RESOURCE_SCHEMES
+    if "allowed_schemes" in data and data["allowed_schemes"] is not None:
+        if not isinstance(data["allowed_schemes"], list):
+            raise PolicyConfigError(
+                "Field 'resources.allowed_schemes' must be a list of scheme names."
+            )
+        normalized_schemes: list[str] = []
+        for idx, item in enumerate(data["allowed_schemes"]):
+            if not isinstance(item, str) or not item.strip():
+                raise PolicyConfigError(
+                    f"Item {idx} in 'resources.allowed_schemes' must be a non-empty string."
+                )
+            cleaned = item.strip().rstrip(":/").lower()
+            if not _URI_SCHEME_NAME_RE.match(cleaned) or len(cleaned) < 2:
+                raise PolicyConfigError(
+                    f"Invalid URI scheme '{item}' in 'resources.allowed_schemes'."
+                )
+            if cleaned not in normalized_schemes:
+                normalized_schemes.append(cleaned)
+        allowed_schemes = tuple(normalized_schemes)
+
+    return ResourcesPolicy(allowed_schemes=allowed_schemes)
 
 
 def _parse_custom_patterns(raw: object) -> tuple[CustomSecretPattern, ...]:
@@ -447,10 +558,27 @@ def _parse_taint_section(raw: object) -> TaintPolicy:
             data["sensitive_sinks"], "taint.sensitive_sinks"
         )
 
+    taint_on_resources_read = False
+    if "taint_on_resources_read" in data:
+        taint_on_resources_read = _require_bool(
+            data["taint_on_resources_read"], "taint.taint_on_resources_read"
+        )
+
+    untrusted_resource_uris: tuple[str, ...] = ()
+    if (
+        "untrusted_resource_uris" in data
+        and data["untrusted_resource_uris"] is not None
+    ):
+        untrusted_resource_uris = _require_str_tuple(
+            data["untrusted_resource_uris"], "taint.untrusted_resource_uris"
+        )
+
     return TaintPolicy(
         enabled=enabled,
         untrusted_sources=untrusted_sources,
         sensitive_sinks=sensitive_sinks,
+        taint_on_resources_read=taint_on_resources_read,
+        untrusted_resource_uris=untrusted_resource_uris,
     )
 
 
@@ -484,10 +612,17 @@ def parse_policy_dict(
         if "tools" in root_map and root_map["tools"] is not None
         else ToolsPolicy()
     )
-    paths = (
-        _parse_paths_section(root_map["paths"], resolved_base)
-        if "paths" in root_map and root_map["paths"] is not None
-        else PathsPolicy(workspace_root=resolved_base, allowed_roots=(resolved_base,))
+    if "paths" in root_map and root_map["paths"] is not None:
+        paths = _parse_paths_section(root_map["paths"], resolved_base)
+    else:
+        _validate_not_broad_root(resolved_base, "paths.workspace_root")
+        paths = PathsPolicy(
+            workspace_root=resolved_base, allowed_roots=(resolved_base,)
+        )
+    resources = (
+        _parse_resources_section(root_map["resources"])
+        if "resources" in root_map and root_map["resources"] is not None
+        else ResourcesPolicy()
     )
     secrets = (
         _parse_secrets_section(root_map["secrets"])
@@ -512,11 +647,16 @@ def parse_policy_dict(
         secrets=secrets,
         integrity=integrity,
         taint=taint,
+        resources=resources,
     )
 
 
 def load_policy(path: Path, *, base_dir: Path | None = None) -> PolicyConfig:
-    """Load and validate a policy.yaml file from disk (fail-closed on any error)."""
+    """Load and validate a policy.yaml file from disk (fail-closed on any error).
+
+    Relative roots in `paths` resolve against `path.resolve().parent` unless
+    `base_dir` is explicitly provided.
+    """
     try:
         raw_text = path.read_text(encoding="utf-8")
     except OSError as exc:
@@ -531,4 +671,5 @@ def load_policy(path: Path, *, base_dir: Path | None = None) -> PolicyConfig:
             f"Invalid YAML syntax in policy file '{path}': {exc}"
         ) from exc
 
-    return parse_policy_dict(parsed_yaml, base_dir=base_dir)
+    effective_base = base_dir if base_dir is not None else path.resolve().parent
+    return parse_policy_dict(parsed_yaml, base_dir=effective_base)

@@ -40,6 +40,13 @@ class SessionTaintTracker:
                 return pattern
         return None
 
+    def _match_resource_uri(self, uri: str) -> str | None:
+        norm = uri.lower()
+        for pattern in self._policy.untrusted_resource_uris:
+            if fnmatchcase(norm, pattern.lower()):
+                return pattern
+        return None
+
     def check_before_call(self, tool_name: str) -> PolicyVerdict:
         """Fail closed if the session is already data-tainted and tool_name is a sink."""
         if not self._policy.enabled or not self._tainted:
@@ -82,4 +89,24 @@ class SessionTaintTracker:
         self._tainted = True
         self._source_tool = tool_name
         self._source_pattern = src_pattern
+        return True
+
+    def record_permitted_resource_read(self, uri: str) -> bool:
+        """Latch session taint if `resources/read` is configured as untrusted."""
+        if not self._policy.enabled or self._tainted:
+            return False
+
+        if self._policy.taint_on_resources_read:
+            self._tainted = True
+            self._source_tool = f"resources/read:{uri}"
+            self._source_pattern = "*"
+            return True
+
+        matched_pattern = self._match_resource_uri(uri)
+        if matched_pattern is None:
+            return False
+
+        self._tainted = True
+        self._source_tool = f"resources/read:{uri}"
+        self._source_pattern = matched_pattern
         return True

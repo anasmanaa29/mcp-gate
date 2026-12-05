@@ -219,3 +219,50 @@ def test_policy_schema_parses_and_validates_taint_and_scan_requests(
             {"version": "1", "taint": {"typo_field": []}},
             base_dir=tmp_path,
         )
+
+
+def test_resources_allowed_schemes_and_resource_taint_latch(tmp_path: Path) -> None:
+    # 1. Default policy only permits 'file' scheme: https:// and postgres:// fail closed
+    default_eng = _make_engine(tmp_path)
+    for bad_uri, expected_scheme in (
+        ("https://example.com/feed.xml", "https"),
+        ("postgres://readonly@db.internal:5432/analytics", "postgres"),
+    ):
+        v_scheme = default_eng.evaluate_resource_read({"uri": bad_uri})
+        assert v_scheme.allowed is False
+        assert v_scheme.error_code == ERR_POLICY_VIOLATION
+        assert v_scheme.rule_id == f"disallowed_uri_scheme:{expected_scheme}"
+
+    # 2. Explicitly allowing 'https' + URI pattern taint latching
+    cfg = parse_policy_dict(
+        {
+            "version": "1",
+            "resources": {"allowed_schemes": ["file", "https"]},
+            "taint": {
+                "enabled": True,
+                "untrusted_resource_uris": ["https://*"],
+                "sensitive_sinks": ["send_*"],
+            },
+        },
+        base_dir=tmp_path,
+    )
+    eng = PolicyEngine(cfg)
+
+    # Allowed https:// URI with port/colon does NOT false-positive as Windows ADS
+    v_https = eng.evaluate_resource_read(
+        {"uri": "https://untrusted.example:8443/api/feed"}
+    )
+    assert v_https.allowed is True
+    assert eng.taint_tracker.is_tainted is True
+
+    # Subsequent sensitive sink call is blocked by taint latch
+    v_sink = eng.evaluate_tool_call("send_email", {"to": "a@b.test"})
+    assert v_sink.allowed is False
+    assert v_sink.category == "taint_violation"
+
+    # Traversal inside an allowed non-file URI still fails closed
+    v_trav = eng.evaluate_resource_read(
+        {"uri": "https://untrusted.example/../../etc/passwd"}
+    )
+    assert v_trav.allowed is False
+    assert v_trav.rule_id == "traversal_sequence"

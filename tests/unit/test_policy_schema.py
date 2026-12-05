@@ -77,10 +77,77 @@ def test_load_example_policy_file(tmp_path: Path) -> None:
     example_path = repo_root / "examples" / "policy.example.yaml"
     cfg = load_policy(example_path, base_dir=tmp_path)
     assert cfg.version == "1"
-    assert cfg.secrets.action == "block"
+    assert cfg.secrets.action == "redact"
     assert cfg.tools.allowlist == ("read_file", "list_directory", "dump_config")
     assert "exec_*" in cfg.tools.denylist
     assert cfg.paths.workspace_root == tmp_path.resolve()
+    assert cfg.resources.allowed_schemes == ("file",)
+
+
+def test_load_policy_resolves_relative_roots_to_policy_parent_not_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    policy_dir = tmp_path / "configs"
+    project_dir = tmp_path / "project"
+    unrelated_cwd = tmp_path / "unrelated_cwd"
+    policy_dir.mkdir()
+    project_dir.mkdir()
+    unrelated_cwd.mkdir()
+
+    policy_file = policy_dir / "policy.yaml"
+    policy_file.write_text(
+        'version: "1"\npaths:\n  workspace_root: "../project"\n  allowed_roots:\n    - "../project"\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.chdir(unrelated_cwd)
+    cfg = load_policy(policy_file)
+    assert cfg.paths.workspace_root == project_dir.resolve()
+    assert cfg.paths.allowed_roots == (project_dir.resolve(),)
+
+
+def test_broad_filesystem_and_home_roots_fail_closed_unless_explicitly_allowed(
+    tmp_path: Path,
+) -> None:
+    fs_root = str(Path(tmp_path.resolve().anchor).resolve())
+    home_root = str(Path.home().resolve())
+
+    for broad_path in (fs_root, "/", "~", home_root):
+        with pytest.raises(PolicyConfigError, match="allow_broad_roots"):
+            parse_policy_dict(
+                {"version": "1", "paths": {"workspace_root": broad_path}},
+                base_dir=tmp_path,
+            )
+        with pytest.raises(PolicyConfigError, match="allow_broad_roots"):
+            parse_policy_dict(
+                {
+                    "version": "1",
+                    "paths": {
+                        "workspace_root": str(tmp_path),
+                        "allowed_roots": [broad_path],
+                    },
+                },
+                base_dir=tmp_path,
+            )
+
+    # Explicit opt-in permits broad roots when intentionally configured
+    opted_in = parse_policy_dict(
+        {
+            "version": "1",
+            "paths": {
+                "workspace_root": home_root,
+                "allowed_roots": [home_root],
+                "allow_broad_roots": True,
+            },
+        },
+        base_dir=tmp_path,
+    )
+    assert opted_in.paths.allow_broad_roots is True
+    assert opted_in.paths.workspace_root == Path.home().resolve()
+
+    # default_policy() also fails closed on filesystem root or home directory
+    with pytest.raises(PolicyConfigError, match="allow_broad_roots"):
+        default_policy(workspace_root=Path.home().resolve())
 
 
 def test_load_policy_missing_file_raises(tmp_path: Path) -> None:

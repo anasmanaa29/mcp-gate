@@ -188,3 +188,30 @@ def test_blocks_symlink_or_junction_escape_out_of_workspace(
     )
     assert verdict.allowed is False
     assert verdict.rule_id == "outside_allowed_roots"
+
+
+@pytest.mark.parametrize(
+    "generic_escape",
+    [
+        "/./etc/passwd",
+        "///etc//./passwd",
+        "/ETC/passwd",
+        "/srv/app/.env",
+        "/run/secrets/kubernetes.io/serviceaccount/token",
+        "--input=/./etc/shadow",
+        "open(/SRV/keys/master.key)",
+    ],
+)
+def test_universal_generic_string_scanning_normalizes_and_blocks_system_paths(
+    sandbox_dirs: tuple[Path, Path],
+    generic_escape: str,
+) -> None:
+    workspace, _ = sandbox_dirs
+    sandbox = _make_sandbox(workspace)
+
+    verdict = sandbox.validate_arguments(
+        "custom_tool", {"arbitrary_non_path_key": generic_escape}
+    )
+    assert verdict.allowed is False, f"Generic string escaped sandbox: {generic_escape!r}"
+    assert verdict.error_code == ERR_POLICY_VIOLATION
+    assert verdict.rule_id == "outside_allowed_roots"

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import posixpath
 import re
 from pathlib import Path
 from urllib.parse import unquote, urlparse
@@ -32,9 +33,37 @@ _WINDOWS_DRIVE_EMBEDDED_RE = re.compile(
     r"(?:^|[\s\"'=,(])([A-Za-z]:[/\\][^\s\"'`,;)]*)"
 )
 _HOME_PATH_EMBEDDED_RE = re.compile(r"(?:^|[\s\"'=,(])(~[/\\][^\s\"'`,;)]*)")
-_POSIX_SENSITIVE_ABS_RE = re.compile(
-    r"(?:^|[\s\"'=,(])(/(?:etc|root|home|Users|var|tmp|proc|sys|dev|private|"
-    r"opt|usr|bin|sbin|boot|mnt|Volumes|Library|System|Windows|ProgramData)(?:/[^\s\"'`,;)]*)?)"
+_POSIX_ABS_TOKEN_RE = re.compile(r"(?:^|[\s\"'=,(])(/+[^\s\"'`,;)]+)")
+_SENSITIVE_POSIX_ROOT_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "etc",
+        "root",
+        "home",
+        "users",
+        "var",
+        "tmp",
+        "proc",
+        "sys",
+        "dev",
+        "private",
+        "opt",
+        "usr",
+        "bin",
+        "sbin",
+        "boot",
+        "mnt",
+        "volumes",
+        "library",
+        "system",
+        "windows",
+        "programdata",
+        "srv",
+        "run",
+        "media",
+        "snap",
+        "nix",
+        "lost+found",
+    }
 )
 
 # Shell/OS environment variable path expansions ($HOME/, ${HOME}/, %USERPROFILE%\, etc.)
@@ -132,12 +161,39 @@ class PathSandbox:
         return self._path_arg_names | frozenset(name.lower() for name in extra)
 
     def validate_resource_uri(self, uri: str) -> PolicyVerdict:
-        """Strictly validate an MCP `resources/read` URI against allowed roots."""
+        """Strictly validate a `file:` or local-path MCP `resources/read` URI."""
         if not self._policy.enabled:
             return PolicyVerdict(
                 allowed=True, decision="ALLOWED", category="path_boundary"
             )
         return self._validate_explicit_path(uri, "uri")
+
+    def scan_non_file_resource_uri(self, uri: str) -> PolicyVerdict:
+        """Scan an explicitly allowed non-file resource URI for traversal/smuggling."""
+        decoded, unstable_encoding = _iterative_unquote(uri)
+        if unstable_encoding:
+            return _block(
+                "uri",
+                "excessive_url_encoding",
+                "Argument 'uri' uses excessive nested URL encoding.",
+            )
+        if "\x00" in uri or "\x00" in decoded:
+            return _block(
+                "uri",
+                "null_byte",
+                "Argument 'uri' contains a forbidden NUL byte.",
+            )
+        if any(ord(ch) < 32 for ch in decoded):
+            return _block(
+                "uri",
+                "control_char",
+                "Argument 'uri' contains control characters.",
+            )
+        if not self._policy.enabled:
+            return PolicyVerdict(
+                allowed=True, decision="ALLOWED", category="path_boundary"
+            )
+        return self._scan_generic_string(uri, "uri")
 
     def validate_arguments(
         self, tool_name: str, arguments: JsonObject
@@ -266,11 +322,17 @@ class PathSandbox:
                     "invalid_uri",
                     f"Argument '{arg_path}' uses a malformed file URI.",
                 )
-            if parsed.netloc not in ("", "localhost"):
+            if parsed.netloc.lower() not in ("", "localhost"):
                 return _block(
                     arg_path,
                     "remote_file_uri",
                     f"Argument '{arg_path}' references a non-local file URI host.",
+                )
+            if parsed.params or parsed.query or parsed.fragment:
+                return _block(
+                    arg_path,
+                    "invalid_uri",
+                    f"Argument '{arg_path}' contains forbidden query or fragment parameters in file URI.",
                 )
             uri_path, uri_unstable = _iterative_unquote(parsed.path)
             if uri_unstable:
@@ -456,10 +518,21 @@ class PathSandbox:
             if not verdict.allowed:
                 return verdict
 
-        for posix_match in _POSIX_SENSITIVE_ABS_RE.finditer(decoded):
-            verdict = self._validate_explicit_path(posix_match.group(1), arg_path)
-            if not verdict.allowed:
-                return verdict
+        for posix_match in _POSIX_ABS_TOKEN_RE.finditer(decoded):
+            raw_token = posix_match.group(1)
+            collapsed = "/" + raw_token.replace("\\", "/").lstrip("/")
+            norm_posix = posixpath.normpath(collapsed)
+            if not norm_posix.startswith("/") or norm_posix == "/":
+                continue
+            first_seg = norm_posix.lstrip("/").split("/", 1)[0]
+            if not first_seg:
+                continue
+            is_sensitive_root = first_seg.lower() in _SENSITIVE_POSIX_ROOT_SEGMENTS
+            exists_on_posix = os.name != "nt" and Path(f"/{first_seg}").exists()
+            if is_sensitive_root or exists_on_posix:
+                verdict = self._validate_explicit_path(norm_posix, arg_path)
+                if not verdict.allowed:
+                    return verdict
 
         return PolicyVerdict(
             allowed=True, decision="ALLOWED", category="path_boundary"

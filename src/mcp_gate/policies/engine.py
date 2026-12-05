@@ -2,15 +2,36 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
+from urllib.parse import unquote
 
-from mcp_gate.errors import ERR_SECRET_BLOCKED
+from mcp_gate.errors import ERR_POLICY_VIOLATION, ERR_SECRET_BLOCKED
 from mcp_gate.policies.path_sandbox import PathSandbox
 from mcp_gate.policies.schema import PolicyConfig
 from mcp_gate.policies.secrets import SecretScanner
 from mcp_gate.policies.taint import SessionTaintTracker
 from mcp_gate.policies.tool_access import ToolAccessPolicy
 from mcp_gate.types import JsonObject, PolicyVerdict
+
+_EXPLICIT_URI_SCHEME_RE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]+):")
+_SINGLE_LETTER_DRIVE_RE = re.compile(r"^[A-Za-z]:")
+
+
+def _extract_resource_scheme(raw_uri: str) -> str:
+    """Return lowercase URI scheme, treating schemeless or Windows drive paths as 'file'."""
+    probe = raw_uri.strip()
+    for _ in range(4):
+        decoded = unquote(probe)
+        if decoded == probe:
+            break
+        probe = decoded.strip()
+    if _SINGLE_LETTER_DRIVE_RE.match(probe):
+        return "file"
+    match = _EXPLICIT_URI_SCHEME_RE.match(probe)
+    if match is not None:
+        return match.group(1).lower()
+    return "file"
 
 
 class PolicyEngine:
@@ -90,18 +111,63 @@ class PolicyEngine:
         )
 
     def evaluate_resource_read(self, params: JsonObject) -> PolicyVerdict:
-        """Enforce path_sandbox on `params.uri` and outbound secret scanning on `resources/read`."""
+        """Enforce URI scheme policy, path_sandbox, outbound secrets, and taint latching."""
         raw_uri = params.get("uri")
         if isinstance(raw_uri, str):
-            uri_verdict = self._path_sandbox.validate_resource_uri(raw_uri)
-            if not uri_verdict.allowed:
-                return uri_verdict
+            scheme = _extract_resource_scheme(raw_uri)
+            if scheme not in self._config.resources.allowed_schemes:
+                return PolicyVerdict(
+                    allowed=False,
+                    decision="BLOCKED",
+                    category="resource_policy",
+                    rule_id=f"disallowed_uri_scheme:{scheme}",
+                    reason=(
+                        f"Resource URI scheme '{scheme}' is not permitted by "
+                        f"resources.allowed_schemes ({list(self._config.resources.allowed_schemes)!r})."
+                    ),
+                    error_code=ERR_POLICY_VIOLATION,
+                    argument="uri",
+                )
 
-        args_verdict = self._path_sandbox.validate_arguments("resources/read", params)
-        if not args_verdict.allowed:
-            return args_verdict
+            if scheme == "file":
+                uri_verdict = self._path_sandbox.validate_resource_uri(raw_uri)
+                if not uri_verdict.allowed:
+                    return uri_verdict
+                args_verdict = self._path_sandbox.validate_arguments(
+                    "resources/read", params
+                )
+                if not args_verdict.allowed:
+                    return args_verdict
+            else:
+                non_file_verdict = self._path_sandbox.scan_non_file_resource_uri(
+                    raw_uri
+                )
+                if not non_file_verdict.allowed:
+                    return non_file_verdict
+                other_params: JsonObject = {
+                    k: v for k, v in params.items() if k != "uri"
+                }
+                if other_params:
+                    args_verdict = self._path_sandbox.validate_arguments(
+                        "resources/read", other_params
+                    )
+                    if not args_verdict.allowed:
+                        return args_verdict
+        else:
+            args_verdict = self._path_sandbox.validate_arguments(
+                "resources/read", params
+            )
+            if not args_verdict.allowed:
+                return args_verdict
 
-        return self._evaluate_outbound_secrets("resources/read", params)
+        secret_verdict = self._evaluate_outbound_secrets("resources/read", params)
+        if not secret_verdict.allowed:
+            return secret_verdict
+
+        if isinstance(raw_uri, str):
+            self._taint_tracker.record_permitted_resource_read(raw_uri)
+
+        return secret_verdict
 
     def evaluate_prompt_get(self, params: JsonObject) -> PolicyVerdict:
         """Enforce path_sandbox and outbound secret scanning on `prompts/get` params."""
@@ -110,6 +176,10 @@ class PolicyEngine:
             return args_verdict
 
         return self._evaluate_outbound_secrets("prompts/get", params)
+
+    def evaluate_client_response(self, msg: JsonObject) -> PolicyVerdict:
+        """Enforce outbound secret scanning on client replies to server requests (e.g. sampling)."""
+        return self._evaluate_outbound_secrets("client_response", msg)
 
     def _evaluate_outbound_secrets(
         self, target_label: str, payload: JsonObject

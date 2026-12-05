@@ -1,5 +1,5 @@
 # mcp-gate v0.1.1 policy configuration
-# Relative paths under `paths` resolve against the current working directory
+# Relative paths under `paths` resolve against this policy file's parent directory
 # (unless overridden programmatically via `base_dir`).
 version: "1"
 
@@ -24,6 +24,9 @@ paths:
   workspace_root: "."
   allowed_roots:
     - "."
+  # Fail closed on startup if workspace_root or allowed_roots resolve to `/` (or `C:\`)
+  # or the user home directory (`~`) unless explicitly overridden here:
+  allow_broad_roots: false
   path_arg_names:
     - "path"
     - "paths"
@@ -46,11 +49,16 @@ paths:
   # Also inspect all other nested string arguments for traversal or out-of-root paths.
   scan_all_string_arguments: true
 
+resources:
+  # Allowed URI schemes for MCP `resources/read` requests (fail-closed on unlisted schemes).
+  allowed_schemes:
+    - "file"
+
 secrets:
   enabled: true
-  # Fail-closed default: "block" drops leaking responses and returns JSON-RPC -32004.
-  # Set to "redact" to replace matches with [REDACTED:<rule_id>] and forward sanitized text.
-  action: "block"
+  # Engine default is "block" (drops leaking responses with JSON-RPC -32004).
+  # This example sets "redact" to replace matches with [REDACTED:<rule_id>] in-flight.
+  action: "redact"
   # Bidirectional secret guard: block (-32004) outgoing tools/call arguments
   # containing raw or UTF-8 base64-encoded credentials before they reach the server.
   scan_requests: true
@@ -68,8 +76,8 @@ secrets:
 taint:
   enabled: true
   # Indirect prompt-injection defense (session taint latch):
-  # Once any tool matching `untrusted_sources` executes in a session, subsequent
-  # calls to `sensitive_sinks` are blocked fail-closed (-32001, taint_violation).
+  # Once any tool matching `untrusted_sources` (or untrusted `resources/read`) executes,
+  # subsequent calls to `sensitive_sinks` are blocked fail-closed (-32001, taint_violation).
   untrusted_sources: []
   # Example untrusted external data sources:
   #   - "fetch_*"
@@ -80,6 +88,8 @@ taint:
   #   - "send_email"
   #   - "create_issue"
   #   - "post_webhook*"
+  taint_on_resources_read: false
+  untrusted_resource_uris: []
 
 integrity:
   block_on_poisoning: true
