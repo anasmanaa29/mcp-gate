@@ -732,8 +732,8 @@ def test_protocol_fuzzing_duplicate_id_smuggling_and_recovery(
 # ============================================================================
 
 
-def test_version_bumped_to_0_1_1() -> None:
-    assert __version__ == "0.1.1"
+def test_version_bumped_to_0_1_2() -> None:
+    assert __version__ == "0.1.2"
 
 
 def test_case_insensitive_tool_access_denylist_and_allowlist() -> None:

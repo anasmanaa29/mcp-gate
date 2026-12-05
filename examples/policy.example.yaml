@@ -1,4 +1,4 @@
-# mcp-gate v0.1.1 policy configuration
+# mcp-gate v0.1.2 policy configuration
 # Relative paths under `paths` resolve against this policy file's parent directory
 # (unless overridden programmatically via `base_dir`).
 version: "1"

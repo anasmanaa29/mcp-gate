@@ -134,11 +134,11 @@ Wrap any existing `npx`, `uvx`, or `python` MCP server entry in `.mcp.json`, `cl
 | Threat Vector | Defense Layer | Action | JSON-RPC Code |
 | :--- | :--- | :--- | :--- |
 | **Forbidden / Dangerous Tools** (`exec_*`, `delete_*`) | `ToolAccessPolicy` | Hidden from `tools/list` (`hide_denied_tools: true`) **and** blocked on `tools/call` (denylist overrides allowlist). | `-32001` (`ERR_POLICY_VIOLATION`) |
-| **Indirect Prompt Injection (Untrusted Source -> Sink)** | `SessionTaintTracker` | Calling any tool matching `taint.untrusted_sources` latches the session as data-tainted and blocks subsequent calls to `taint.sensitive_sinks` (`category: taint_violation`). | `-32001` (`ERR_POLICY_VIOLATION`) |
-| **Path Traversal & Symlink Escape** (`../../.env`, `/etc/passwd`, `%2e%2e`, symlinks/junctions, UNC/NT/ADS) | `PathSandbox` | Explicit path keys resolved via `Path.resolve()` against `allowed_roots`; nested strings scanned for traversal & outside-root paths. | `-32001` (`ERR_POLICY_VIOLATION`) |
-| **`.mcp.json` Command Drift, Rug-Pull & Identity Spoofing** | `IntegrityGuard` + `verify-config` | Verifies `server_command_sha256` **pre-spawn**, `server_info` (`name`, `version`) on `initialize`, and tool SHA-256 digests against `mcp-gate.lock.json` + session TOFU hashes (including `__mcpgate_preflight_<N>` probes). | `-32002` (`ERR_INTEGRITY_VIOLATION`) |
-| **Tool-Poisoning Prompt Injection** (`<IMPORTANT>`, hidden comments, Bidi/zero-width/homoglyph smuggling, stealth directives) | `scanner.py` | Recursively scans `description`, `inputSchema`, `outputSchema`, `annotations`, and JSON keys; blocks `lock` and taints runtime sessions. | `-32003` (`ERR_TOOL_POISONING`) |
-| **Bidirectional Credential Exfiltration** (AWS keys, GitHub PATs, PEM keys, vendor keys, JWTs, DB URIs, `.env` secrets, UTF-8 base64) | `SecretScanner` | Blocks outbound secrets in `tools/call` arguments (`secrets.scan_requests: true`), and blocks (`action: "block"`, default) or redacts (`action: "redact"`) inbound responses and server notifications. | `-32004` (`ERR_SECRET_BLOCKED`) |
+| **Indirect Prompt Injection (Untrusted Source -> Sink)** | `SessionTaintTracker` | Calling any tool matching `taint.untrusted_sources` (or untrusted `resources/read`) latches the session as data-tainted and blocks subsequent calls to `taint.sensitive_sinks` (`category: taint_violation`). | `-32001` (`ERR_POLICY_VIOLATION`) |
+| **Path Traversal, Broad Roots & URI Scheme Escape** (`../../.env`, `/./etc/passwd`, `/ETC/passwd`, symlinks/junctions, non-`file` schemes) | `PathSandbox` + `ResourcesPolicy` | Relative roots anchor to `policy.yaml`'s directory; `/` and `~` fail closed on startup (`allow_broad_roots: false`); `resources/read` restricts `allowed_schemes` (`["file"]` default); nested strings normalize & block out-of-root paths. | `-32001` (`ERR_POLICY_VIOLATION`) |
+| **`.mcp.json` Command/Env Hijack, Rug-Pull & Drift** | `IntegrityGuard` + `verify-config` | Verifies `server_command_sha256` **pre-spawn**, rejects dangerous `.mcp.json` `env` overrides (`LD_PRELOAD`, `PYTHONPATH`, `NODE_OPTIONS`), pins `server_info` + `instructions_sha256` on `initialize`, and enforces taint across `tools/call`, `resources/read`, `prompts/get`, and `sampling/createMessage`. | `-32002` (`ERR_INTEGRITY_VIOLATION`) |
+| **Tool & `initialize.instructions` Poisoning** (`<IMPORTANT>`, hidden comments, Bidi/zero-width/homoglyph smuggling, stealth directives) | `scanner.py` | Scans `initialize.result.instructions`, `description`, `inputSchema`, `outputSchema`, `annotations`, and JSON keys; blocks `lock` and taints runtime sessions. | `-32003` (`ERR_TOOL_POISONING`) |
+| **Bidirectional Credential Exfiltration** (AWS keys, GitHub PATs, PEM keys, vendor keys, JWTs, DB URIs, `.env` secrets, UTF-8 base64) | `SecretScanner` | Blocks outbound secrets in `tools/call`, `resources/read`, `prompts/get`, and client sampling replies (`secrets.scan_requests: true`); blocks (`action: "block"`, default) or redacts (`action: "redact"`) inbound responses and server notifications. | `-32004` (`ERR_SECRET_BLOCKED`) |
 | **Memory Exhaustion via Unbounded Frame** | `transport.py` | Incremental bounded line framer rejects frames exceeding `--max-frame-bytes` (`10 MiB` default). | `-32005` (`ERR_FRAME_TOO_LARGE`) |
 
 ---
@@ -174,12 +174,16 @@ paths:
   enabled: true
   workspace_root: "."
   allowed_roots: ["."]
+  allow_broad_roots: false
   scan_all_string_arguments: true
+
+resources:
+  allowed_schemes: ["file"]
 
 secrets:
   enabled: true
   action: "block"          # "block" (fail-closed default) or "redact" on responses
-  scan_requests: true      # Block (-32004) outbound secrets in tools/call arguments
+  scan_requests: true      # Block (-32004) outbound secrets in requests & sampling replies
   custom_patterns:
     - id: "internal_token"
       description: "Internal service token"
@@ -190,6 +194,8 @@ taint:
   enabled: true
   untrusted_sources: ["fetch_*", "web_*"]
   sensitive_sinks: ["create_*", "send_*", "post_*"]
+  taint_on_resources_read: false
+  untrusted_resource_uris: []
 
 integrity:
   block_on_poisoning: true
@@ -201,7 +207,7 @@ integrity:
 
 ## Scope & Roadmap
 
-- **v0.1.1 (Current)**: Secures local `stdio` JSON-RPC 2.0 MCP servers across Linux, macOS, and Windows — inspecting `tools/list`, `tools/call`, `resources/read`, and `prompts/get` (including JSON-RPC batch arrays, multi-page `nextCursor` pagination, `.mcp.json` verification, and secret-safe `audit.jsonl` telemetry).
+- **v0.1.2 (Current)**: Secures local `stdio` JSON-RPC 2.0 MCP servers across Linux, macOS, and Windows — inspecting `initialize` (`serverInfo` + `instructions`), `tools/list`, `tools/call`, `resources/read`, `prompts/get`, and `sampling/createMessage` (including JSON-RPC batch arrays, multi-page `nextCursor` pagination, `.mcp.json` command & `env` verification, and secret-safe `audit.jsonl` telemetry).
 - **v0.2.0 (Planned)**:
   - **Streamable HTTP and legacy SSE transport proxy** for remote MCP servers.
   - **Response Size / Token-Bloat Guard** to cap per-call response bytes/tokens and prevent context-window DoS or runaway token spend.
