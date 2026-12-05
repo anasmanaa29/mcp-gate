@@ -192,3 +192,39 @@ def test_clean_response_passes_without_modification() -> None:
     assert verdict.allowed is True
     assert verdict.decision == "ALLOWED"
     assert out == response
+
+
+def test_dotenv_secret_ignores_normal_source_code_and_catches_real_configs() -> None:
+    scanner = SecretScanner(SecretsPolicy(action="block"))
+
+    benign_code_lines = [
+        "password = hash_password(raw_input)",
+        'token = jwt.encode(payload, signing_key, algorithm="HS256")',
+        'api_key = os.environ.get("STRIPE_API_KEY")',
+        'secret_key = os.getenv("APP_SECRET_KEY")',
+        "auth_token = self.auth_token_provider",
+        "client_secret = process.env.OAUTH_CLIENT_SECRET",
+        "secret_key = settings.DJANGO_SECRET_KEY",
+        'db_password = config["database_password"]',
+        "password: Optional[str] = None",
+        "password = hashed_user_password",
+        "if token == expected_session_token:",
+        "STRIPE_API_KEY=${STRIPE_API_KEY}",
+        "API_KEY=%PROD_API_KEY%",
+    ]
+    for code_line in benign_code_lines:
+        _, rules, should_block = scanner.redact_text(code_line)
+        assert rules == (), f"False positive on source code line {code_line!r}: {rules}"
+        assert should_block is False
+
+    # Real .env, YAML, and JSON secret assignments MUST still be caught
+    real_secret_lines = [
+        "DB_PASSWORD=" + "Sup3rS3cretDatabasePass!99",
+        'API_KEY="' + 'prod_live_secret_value_12345"',
+        "auth_token: '" + "BearerStaticSecret987654'",
+        '{"client_secret": "' + 'oauth_secret_val_99887766"}',
+    ]
+    for secret_line in real_secret_lines:
+        _, rules, should_block = scanner.redact_text(secret_line)
+        assert "dotenv_secret" in rules, f"Missed real secret line: {secret_line!r}"
+        assert should_block is True

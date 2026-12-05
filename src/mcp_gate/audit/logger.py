@@ -117,13 +117,23 @@ class AuditLogger:
         if sanitized_reason is not None:
             sanitized_reason, _, _ = self._redactor.redact_text(sanitized_reason)
 
+        sanitized_tool_name: str | None = event.tool_name
+        if sanitized_tool_name is not None:
+            sanitized_tool_name, _, _ = self._redactor.redact_text(sanitized_tool_name)
+
+        sanitized_rpc_id: RpcId | None = event.rpc_id
+        if isinstance(sanitized_rpc_id, str):
+            sanitized_rpc_id, _, _ = self._redactor.redact_text(sanitized_rpc_id)
+
+        sanitized_method, _, _ = self._redactor.redact_text(event.method)
+
         safe_event = AuditEvent(
             timestamp=event.timestamp,
             session_id=event.session_id,
             direction=event.direction,
-            rpc_id=event.rpc_id,
-            method=event.method,
-            tool_name=event.tool_name,
+            rpc_id=sanitized_rpc_id,
+            method=sanitized_method,
+            tool_name=sanitized_tool_name,
             decision=event.decision,
             category=event.category,
             rule_id=event.rule_id,

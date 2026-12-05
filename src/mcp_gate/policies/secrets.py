@@ -87,7 +87,15 @@ _BUILTIN_RULE_SPECS: tuple[tuple[str, str, str, bool], ...] = (
         r"(?i)(\b[A-Z0-9_]*(?:API[_-]?KEY|SECRET[_-]?KEY|ACCESS[_-]?TOKEN|"
         r"AUTH[_-]?TOKEN|CLIENT[_-]?SECRET|PRIVATE[_-]?KEY|SIGNING[_-]?SECRET|"
         r"DB[_-]?PASSWORD|DATABASE[_-]?PASSWORD|PASSWORD|PASSWD|TOKEN)"
-        r"\s*[:=]\s*['\"]?)(?!\[REDACTED:)([^\s\"'`,;}{]{8,})(['\"]?)",
+        r"['\"]?\s*(?<![=!<>])[:=](?![=>])\s*['\"]?+)"
+        r"(?!\[REDACTED:)"
+        r"(?!\$\{?[A-Za-z_])"
+        r"(?!%[A-Za-z_][A-Za-z0-9_]*%)"
+        r"(?!(?:true|false|null|none|undefined|changeme)\b)"
+        r"(?![A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+(?=$|[\s\"'`,;#}\]]))"
+        r"(?!(?<!['\"])[A-Za-z_]+(?=$|[\s,;}\]]|#))"
+        r"([^\s\"'`,;(){}\[\]<>]{8,})"
+        r"(['\"]?)(?=$|[\s,;}\]]|#)",
         True,
     ),
 )

@@ -67,3 +67,37 @@ def test_audit_logger_none_path_acts_as_noop() -> None:
             )
         )
         assert logger.events_written == 1
+
+
+def test_audit_logger_redacts_secrets_in_tool_name_uri_and_string_rpc_id(
+    tmp_path: Path,
+) -> None:
+    log_path = tmp_path / "uri_leak_audit.jsonl"
+    fake_gh = make_synthetic_github_pat()
+    fake_aws = make_synthetic_aws_key()
+    cred_uri = "postgres" + "://admin:" + "TopS3cretUriPass!@" + "db.internal:5432/prod"
+
+    with AuditLogger(log_path) as logger:
+        logger.log(
+            AuditEvent(
+                timestamp=utc_now_iso(),
+                session_id="sess-uri",
+                direction="client_to_server",
+                rpc_id=f"req-{fake_aws}",
+                method="resources/read",
+                tool_name=cred_uri,
+                decision="BLOCKED",
+                category="resource_policy",
+                rule_id="disallowed_uri_scheme:postgres",
+                reason="Blocked disallowed scheme",
+                sanitized_args={"uri": cred_uri, "extra": fake_gh},
+            )
+        )
+
+    raw_disk = log_path.read_text(encoding="utf-8")
+    assert "TopS3cretUriPass!" not in raw_disk
+    assert fake_aws not in raw_disk
+    assert fake_gh not in raw_disk
+    records = read_audit_log(log_path)
+    assert records[0]["tool_name"] == "[REDACTED:connection_uri]"
+    assert records[0]["rpc_id"] == "req-[REDACTED:aws_access_key]"

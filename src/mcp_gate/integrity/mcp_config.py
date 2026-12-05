@@ -9,6 +9,34 @@ from mcp_gate.errors import LockfileError
 from mcp_gate.integrity.lockfile import Lockfile, verify_command_against_lockfile
 from mcp_gate.types import IntegrityFinding, JsonObject, is_json_object
 
+_DANGEROUS_ENV_KEYS: frozenset[str] = frozenset(
+    {
+        "LD_PRELOAD",
+        "LD_LIBRARY_PATH",
+        "LD_AUDIT",
+        "DYLD_INSERT_LIBRARIES",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FRAMEWORK_PATH",
+        "PYTHONPATH",
+        "PYTHONSTARTUP",
+        "PYTHONHOME",
+        "NODE_OPTIONS",
+        "PERL5OPT",
+        "PERL5LIB",
+        "RUBYOPT",
+        "RUBYLIB",
+        "BASH_ENV",
+        "ENV",
+        "PROMPT_COMMAND",
+        "JAVA_TOOL_OPTIONS",
+        "_JAVA_OPTIONS",
+        "JDK_JAVA_OPTIONS",
+        "DOTNET_STARTUP_HOOKS",
+        "COR_ENABLE_PROFILING",
+        "CORECLR_ENABLE_PROFILING",
+    }
+)
+
 
 def _is_mcpgate_wrapper(command: str, args: list[str]) -> bool:
     """Return True if the .mcp.json entry invokes `mcp-gate run ... -- <cmd>`."""
@@ -141,5 +169,25 @@ def verify_mcp_config_file(
                     reason=f"[{key}] {drift.reason}",
                 )
             )
+
+        raw_env = raw_entry.get("env")
+        if raw_env is not None:
+            if not is_json_object(raw_env):
+                raise LockfileError(
+                    f"Server entry '{key}' in '{config_path}' field 'env' must be a JSON object."
+                )
+            for env_key in sorted(raw_env.keys()):
+                if env_key.upper() in _DANGEROUS_ENV_KEYS:
+                    findings.append(
+                        IntegrityFinding(
+                            tool_name=key,
+                            rule_id="dangerous_env_override",
+                            category="integrity",
+                            reason=(
+                                f"[{key}] MCP config sets dangerous code-injection "
+                                f"environment variable '{env_key}'."
+                            ),
+                        )
+                    )
 
     return tuple(checked), tuple(findings)
